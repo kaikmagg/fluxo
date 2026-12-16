@@ -1,0 +1,1105 @@
+/*
+ * Fluxo — aplicativo (interface, armazenamento, voz, bloqueio, exportações).
+ * Depende de parser.js (frases -> lançamentos) e core.js (cálculos e assistente).
+ */
+(() => {
+  'use strict';
+  const P = window.FluxoParser, C = window.FluxoCore;
+  const { fmt, fmtDate } = C;
+  const app = document.getElementById('app');
+  const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  const today = () => { const d = new Date(); d.setHours(12, 0, 0, 0); return d; };
+  const todayStr = () => P.ymd(today());
+  const VERSION = '1.0.0';
+
+  /* =========================================================
+   * Ícones
+   * ======================================================= */
+  const ic = (d) => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${d}</svg>`;
+  const I = {
+    mic: ic('<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>'),
+    send: ic('<path d="M5 12h14M13 6l6 6-6 6"/>'),
+    gear: ic('<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>'),
+    plus: ic('<path d="M12 5v14M5 12h14"/>'),
+    minus: ic('<path d="M5 12h14"/>'),
+    swap: ic('<path d="M7 7h13l-4-4M17 17H4l4 4"/>'),
+    left: ic('<path d="M15 18l-6-6 6-6"/>'),
+    right: ic('<path d="M9 18l6-6-6-6"/>'),
+    x: ic('<path d="M18 6L6 18M6 6l12 12"/>'),
+    back: ic('<path d="M15 18l-6-6 6-6"/>'),
+    search: ic('<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/>'),
+    lock: ic('<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>'),
+  };
+
+  /* =========================================================
+   * Armazenamento local (IndexedDB, com reserva em localStorage)
+   * ======================================================= */
+  const DB = (() => {
+    let dbp = null;
+    const open = () => dbp || (dbp = new Promise((res, rej) => {
+      const r = indexedDB.open('fluxo', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('kv');
+      r.onsuccess = () => res(r.result);
+      r.onerror = () => rej(r.error);
+    }));
+    const run = async (mode, fn) => {
+      const db = await open();
+      return new Promise((res, rej) => {
+        const t = db.transaction('kv', mode);
+        const req = fn(t.objectStore('kv'));
+        t.oncomplete = () => res(req && req.result);
+        t.onerror = () => rej(t.error);
+        t.onabort = () => rej(t.error);
+      });
+    };
+    return {
+      async get(k) { try { return await run('readonly', (s) => s.get(k)); } catch (e) { const v = localStorage.getItem('fluxo:' + k); return v ? JSON.parse(v) : undefined; } },
+      async set(k, v) { try { await run('readwrite', (s) => s.put(v, k)); } catch (e) { localStorage.setItem('fluxo:' + k, JSON.stringify(v)); } },
+    };
+  })();
+
+  const newState = () => ({
+    version: 1,
+    settings: { name: '', autoSave: false, quickStart: true, defaultAccountId: 'cc', lock: false, credId: null, pinHash: null, lastBackup: null, created: todayStr() },
+    accounts: [
+      { id: 'carteira', name: 'Carteira', type: 'dinheiro', institution: '', initialBalance: 0 },
+      { id: 'cc', name: 'Conta corrente', type: 'corrente', institution: '', initialBalance: 0 },
+    ],
+    categories: P.DEFAULT_CATEGORIES.map((c) => ({ ...c, kw: [...c.kw] })),
+    txs: [], recurring: [], learn: {}, chat: [],
+  });
+  // Garante que dados antigos ou restaurados tenham todos os campos
+  function migrate(s) {
+    const base = newState();
+    s = s && typeof s === 'object' ? s : base;
+    s.settings = { ...base.settings, ...(s.settings || {}) };
+    for (const k of ['accounts', 'categories', 'txs', 'recurring', 'chat']) if (!Array.isArray(s[k])) s[k] = base[k];
+    if (!s.categories.length) s.categories = base.categories;
+    s.learn = s.learn || {};
+    s.version = 1;
+    return s;
+  }
+
+  let S = null;
+  let saveTimer = null;
+  const save = () => { clearTimeout(saveTimer); saveTimer = setTimeout(flush, 80); };
+  const flush = () => { clearTimeout(saveTimer); if (S) return DB.set('state', S).catch((e) => toast('Erro ao salvar: ' + e.message)); };
+
+  /* =========================================================
+   * Estado da interface
+   * ======================================================= */
+  const ui = { view: 'inicio', period: 'mes', custom: null, filter: 'todos', search: '', limit: 120, rep: { unit: 'mes', offset: 0 }, draft: null };
+  const VIEWS_OK = ['inicio', 'extrato', 'relatorios', 'assistente', 'mais'];
+
+  /* =========================================================
+   * Utilidades de interface: toast, diálogo, folha inferior
+   * ======================================================= */
+  let toastTimer;
+  function toast(msg, action) {
+    document.querySelectorAll('.toast').forEach((t) => t.remove());
+    const el = document.createElement('div');
+    el.className = 'toast'; el.setAttribute('role', 'status');
+    el.innerHTML = `<span>${esc(msg)}</span>${action ? `<button>${esc(action.label)}</button>` : ''}`;
+    if (action) el.querySelector('button').onclick = () => { el.remove(); action.fn(); };
+    document.body.appendChild(el);
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.remove(), action ? 6000 : 3500);
+  }
+  function ask(msg, { ok = 'Confirmar', cancel = 'Cancelar', danger = false } = {}) {
+    return new Promise((res) => {
+      const scrim = document.createElement('div'); scrim.className = 'scrim show'; scrim.style.zIndex = 59;
+      const d = document.createElement('div'); d.className = 'dialog'; d.setAttribute('role', 'alertdialog');
+      d.innerHTML = `<p>${esc(msg)}</p><div class="btns"><button class="btn" data-r="0">${esc(cancel)}</button><button class="btn ${danger ? 'danger' : 'primary'}" data-r="1">${esc(ok)}</button></div>`;
+      const done = (v) => { scrim.remove(); d.remove(); res(v); };
+      d.addEventListener('click', (e) => { const b = e.target.closest('[data-r]'); if (b) done(b.dataset.r === '1'); });
+      scrim.onclick = () => done(false);
+      document.body.append(scrim, d);
+      d.querySelector('[data-r="1"]').focus();
+    });
+  }
+  let sheetEl = null, scrimEl = null, sheetClose = null;
+  function openSheet(html, { onClose } = {}) {
+    closeSheet(true);
+    scrimEl = document.createElement('div'); scrimEl.className = 'scrim';
+    sheetEl = document.createElement('div'); sheetEl.className = 'sheet'; sheetEl.setAttribute('role', 'dialog');
+    sheetEl.innerHTML = '<div class="grab"></div>' + html;
+    scrimEl.onclick = () => closeSheet();
+    document.body.append(scrimEl, sheetEl);
+    sheetClose = onClose || null;
+    requestAnimationFrame(() => { scrimEl.classList.add('show'); sheetEl.classList.add('show'); });
+    return sheetEl;
+  }
+  function setSheet(html) { if (sheetEl) { sheetEl.innerHTML = '<div class="grab"></div>' + html; sheetEl.scrollTop = 0; } }
+  function closeSheet(instant) {
+    if (!sheetEl) return;
+    const s = sheetEl, sc = scrimEl, cb = sheetClose;
+    sheetEl = scrimEl = sheetClose = null;
+    if (stopVoice) stopVoice();
+    if (instant) { s.remove(); sc.remove(); } else { s.classList.remove('show'); sc.classList.remove('show'); setTimeout(() => { s.remove(); sc.remove(); }, 250); }
+    if (cb) cb();
+  }
+
+  /* =========================================================
+   * Dinheiro e datas
+   * ======================================================= */
+  function parseMoney(str) {
+    let s = String(str || '').replace(/[R$\s]/g, '');
+    if (!s) return null;
+    if (s.includes(',')) s = s.replace(/\./g, '').replace(',', '.');
+    else if (/^\d{1,3}(\.\d{3})+$/.test(s)) s = s.replace(/\./g, '');
+    const v = Number(s);
+    return isFinite(v) && v >= 0 ? Math.round(v * 100) : null;
+  }
+  const moneyInput = (c) => (c == null ? '' : (c / 100).toFixed(2).replace('.', ','));
+  function addMonths(dateStr, n) {
+    const d = P.parseYmd(dateStr);
+    const y = d.getFullYear(), m = d.getMonth() + n;
+    const dim = P.daysInMonth(y, m);
+    return P.ymd(new Date(y, m, Math.min(d.getDate(), dim)));
+  }
+  const accName = (id) => (C.accById(S, id) || {}).name || '—';
+  const activeAccounts = () => S.accounts.filter((a) => !a.archived);
+  const catOf = (id) => S.categories.find((c) => c.id === id);
+  const TYPE_LABEL = { dinheiro: 'Dinheiro', corrente: 'Conta corrente', poupanca: 'Poupança', investimento: 'Investimento', credito: 'Cartão de crédito', outra: 'Outra' };
+
+  /* =========================================================
+   * Gráficos (SVG desenhado aqui, sem bibliotecas — funciona offline)
+   * ======================================================= */
+  const chartW = () => Math.max(260, Math.min(608, document.documentElement.clientWidth - 32) - 32);
+  function barsChart(buckets) {
+    const W = chartW(), H = 180, pb = 18, pt = 20;
+    const max = Math.max(1, ...buckets.map((b) => Math.max(b.in, b.out)));
+    const bw = (W - 4) / buckets.length;
+    const gap = Math.max(1, Math.min(4, bw * 0.15));
+    const barw = Math.max(1.5, (bw - gap * 3) / 2);
+    const step = Math.ceil(buckets.length / 7);
+    let s = `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Gráfico de entradas e saídas">`;
+    s += `<line x1="0" x2="${W}" y1="${H - pb}" y2="${H - pb}" stroke="var(--line)"/>`;
+    buckets.forEach((b, i) => {
+      const x = 2 + i * bw + gap;
+      const hi = ((H - pb - pt) * b.in) / max, ho = ((H - pb - pt) * b.out) / max;
+      if (b.in) s += `<rect x="${x.toFixed(1)}" y="${(H - pb - hi).toFixed(1)}" width="${barw.toFixed(1)}" height="${hi.toFixed(1)}" rx="${Math.min(3, barw / 2)}" fill="var(--in)"><title>${esc(b.label)}: entradas ${fmt(b.in)}</title></rect>`;
+      if (b.out) s += `<rect x="${(x + barw + gap).toFixed(1)}" y="${(H - pb - ho).toFixed(1)}" width="${barw.toFixed(1)}" height="${ho.toFixed(1)}" rx="${Math.min(3, barw / 2)}" fill="var(--out)"><title>${esc(b.label)}: saídas ${fmt(b.out)}</title></rect>`;
+      if (i % step === 0) s += `<text x="${(2 + i * bw + bw / 2).toFixed(1)}" y="${H - 4}" text-anchor="middle">${esc(b.label)}</text>`;
+    });
+    if (max > 1) s += `<text x="${W - 2}" y="12" text-anchor="end">${esc(fmt(max))}</text>`;
+    s += "</svg>";
+    return s + '<div class="legend"><span><i style="background:var(--in)"></i>Entradas</span><span><i style="background:var(--out)"></i>Saídas</span></div>';
+  }
+  function lineChart(points) {
+    const W = chartW(), H = 150, pb = 18, pt = 14;
+    if (points.length < 2) return '<div class="empty">Poucos dados para o gráfico.</div>';
+    const vals = points.map((p) => p.value);
+    let min = Math.min(...vals), max = Math.max(...vals);
+    if (min === max) { min -= 100; max += 100; }
+    const x = (i) => 4 + (i * (W - 8)) / (points.length - 1);
+    const y = (v) => pt + ((H - pb - pt) * (max - v)) / (max - min);
+    const d = points.map((p, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(p.value).toFixed(1)}`).join('');
+    const area = `${d}L${x(points.length - 1).toFixed(1)},${H - pb}L${x(0)},${H - pb}Z`;
+    const last = points[points.length - 1];
+    let s = `<svg class="chart" viewBox="0 0 ${W} ${H}" style="height:${H}px" role="img" aria-label="Evolução do saldo">`;
+    s += `<path d="${area}" fill="var(--accent)" opacity=".10"/><path d="${d}" fill="none" stroke="var(--accent)" stroke-width="2.2" stroke-linejoin="round"/>`;
+    if (min < 0 && max > 0) s += `<line x1="0" x2="${W}" y1="${y(0)}" y2="${y(0)}" stroke="var(--muted)" stroke-dasharray="3 3"/>`;
+    s += `<circle cx="${x(points.length - 1)}" cy="${y(last.value)}" r="3.5" fill="var(--accent)"/>`;
+    s += `<text x="4" y="${H - 4}">${esc(points[0].label)}</text><text x="${W - 4}" y="${H - 4}" text-anchor="end">${esc(last.label)}</text>`;
+    s += `<text x="${W - 4}" y="10" text-anchor="end">${esc(fmt(max))}</text></svg>`;
+    return s;
+  }
+  // Agrupa lançamentos em barras por dia ou por mês
+  function buckets(from, to) {
+    const days = Math.round((P.parseYmd(to) - P.parseYmd(from)) / 864e5) + 1;
+    const txs = C.realized(S, from, to, today());
+    if (days <= 62) {
+      const map = new Map();
+      for (let d = P.parseYmd(from); P.ymd(d) <= to; d = P.addDays(d, 1)) map.set(P.ymd(d), { label: String(d.getDate()), in: 0, out: 0 });
+      for (const t of txs) { const b = map.get(t.date); if (b && t.kind !== 'transfer') b[t.kind] += t.amount; }
+      return [...map.values()];
+    }
+    const map = new Map();
+    for (let d = P.parseYmd(from.slice(0, 8) + '01'); P.ymd(d) <= to; d = new Date(d.getFullYear(), d.getMonth() + 1, 1)) map.set(P.ymd(d).slice(0, 7), { label: C.MON[d.getMonth()], in: 0, out: 0 });
+    for (const t of txs) { const b = map.get(t.date.slice(0, 7)); if (b && t.kind !== 'transfer') b[t.kind] += t.amount; }
+    return [...map.values()];
+  }
+  function sampleSeries(series) {
+    const step = Math.ceil(series.length / 90);
+    const out = series.filter((_, i) => i % step === 0 || i === series.length - 1);
+    return out.map((p) => ({ label: fmtDate(p.date), value: p.value }));
+  }
+
+  /* =========================================================
+   * Componentes de lista
+   * ======================================================= */
+  function initials(s) { return (s || '?').trim().charAt(0).toUpperCase(); }
+  function txRow(t) {
+    const cat = catOf(t.categoryId);
+    const color = t.kind === 'transfer' ? 'var(--tr)' : cat ? cat.color : '#868e96';
+    const future = t.date > todayStr();
+    const sub = t.kind === 'transfer'
+      ? `${esc(accName(t.accountId))} → ${esc(accName(t.toAccountId))}`
+      : [cat ? cat.name : 'Sem categoria', accName(t.accountId), C.METHOD_LABEL[t.method]].filter(Boolean).map(esc).join(' · ');
+    const sign = t.kind === 'in' ? '+' : t.kind === 'out' ? '−' : '';
+    const tags = (t.installment ? ` <span class="tag">${t.installment.n}/${t.installment.total}</span>` : '') + (future ? ' <span class="tag warn">previsto</span>' : '');
+    return `<button class="item" data-act="edit" data-id="${esc(t.id)}">
+      <span class="dot" style="background:${esc(color)}">${t.kind === 'transfer' ? '⇄' : esc(initials(cat ? cat.name : t.desc))}</span>
+      <span class="main"><div class="t">${esc(t.desc || (cat && cat.name) || '—')}${tags}</div><div class="s">${t.party && t.party !== t.desc ? esc(t.party) + ' · ' : ''}${sub}</div></span>
+      <span class="amt num ${t.kind === 'in' ? 'in' : t.kind === 'out' ? 'out' : 'tr'}">${sign}${esc(fmt(t.amount))}</span>
+    </button>`;
+  }
+  function commitmentRow(x) {
+    const cat = catOf(x.categoryId);
+    const color = x.type === 'fatura' ? 'var(--tr)' : cat ? cat.color : '#868e96';
+    const tag = x.overdue ? '<span class="tag warn">atrasado</span>' : `<span class="tag">${x.type === 'fatura' ? 'fatura' : x.type === 'recorrente' ? 'recorrente' : 'agendado'}</span>`;
+    const btn = x.type === 'recorrente' ? `<button class="mini" data-act="regRec" data-id="${esc(x.recurringId)}" data-m="${esc(x.refMonth)}">Registrar</button>`
+      : x.type === 'fatura' ? `<button class="mini" data-act="payCard" data-id="${esc(x.cardId)}" data-v="${x.amount}">Pagar</button>` : '';
+    return `<div class="item"><span class="dot" style="background:${esc(color)}">${esc(initials(x.desc))}</span>
+      <span class="main"><div class="t">${esc(x.desc)} ${tag}</div><div class="s">${esc(C.fmtDateLong(x.date))} · <span class="${x.kind === 'in' ? 'in' : 'out'}">${x.kind === 'in' ? '+' : '−'}${esc(fmt(x.amount))}</span></div></span>${btn}</div>`;
+  }
+  const header = (title, sub) => `<header class="top"><div><div class="sub">${esc(sub || '')}</div><h1>${esc(title)}</h1></div><button class="iconbtn" data-go="mais" aria-label="Ajustes">${I.gear}</button></header>`;
+
+  /* =========================================================
+   * Tela: Início (painel)
+   * ======================================================= */
+  function viewInicio() {
+    const t = today(), ts = todayStr();
+    const r = C.periodRange(ui.period, t, ui.custom);
+    const txs = C.realized(S, r.from, r.to, t);
+    const tot = C.totals(txs);
+    // compara com o mesmo número de dias do período anterior
+    const prev = C.previousRange(r);
+    const elapsed = Math.round((P.parseYmd(r.to < ts ? r.to : ts) - P.parseYmd(r.from)) / 864e5);
+    const prevTo = P.ymd(P.addDays(P.parseYmd(prev.from), Math.max(0, elapsed)));
+    const ptot = C.totals(C.realized(S, prev.from, prevTo < prev.to ? prevTo : prev.to, t));
+    const cmp = (a, b) => { if (!b) return a ? 'sem base anterior' : '—'; const p = Math.round(((a - b) / b) * 100); return `${p >= 0 ? '+' : '−'}${Math.abs(p)}% vs anterior`; };
+    const cash = C.cashBalance(S, ts);
+    const cards = activeAccounts().filter((a) => a.type === 'credito');
+    const debt = cards.reduce((s, c) => s + C.cardFaturas(S, c, t).debt, 0);
+    const name = S.settings.name ? `Olá, ${S.settings.name}` : 'Fluxo';
+    const periods = [['hoje', 'Hoje'], ['semana', 'Semana'], ['mes', 'Mês'], ['mesAnterior', 'Mês anterior'], ['custom', 'Período…']];
+
+    let h = header(name, new Intl.DateTimeFormat('pt-BR', { weekday: 'long', day: 'numeric', month: 'long' }).format(t));
+    h += `<section class="card hero"><div class="lbl">Saldo disponível</div><div class="big num ${cash < 0 ? 'out' : ''}">${esc(fmt(cash))}</div>
+      <div class="note">${debt ? `Cartões: ${esc(fmt(debt))} em faturas a pagar` : 'Contas e carteira, sem cartões de crédito'}</div>
+      <div class="quick noprint">
+        <button data-act="new" data-k="in"><span class="in">${I.plus}</span>Entrada</button>
+        <button data-act="new" data-k="out"><span class="out">${I.minus}</span>Saída</button>
+        <button data-act="voice"><span style="color:var(--accent)">${I.mic}</span>Falar</button>
+      </div></section>`;
+
+    if (!S.txs.length) {
+      h += `<section class="card"><h2>Comece por aqui</h2><p class="muted" style="margin:0 0 12px">Escreva ou fale como numa conversa: “gastei 45 na padaria”, “recebi 500 do cliente João”. O Fluxo entende, categoriza e pede confirmação.</p>
+        <div class="btns"><button class="btn" data-act="accounts">Ajustar saldos iniciais</button><button class="btn primary" data-act="quick">Primeiro lançamento</button></div></section>`;
+    }
+    const lastB = S.settings.lastBackup;
+    if (S.txs.length >= 15 && (!lastB || (t - P.parseYmd(lastB)) / 864e5 > 30)) {
+      h += `<div class="notice">Seus dados ficam só neste iPhone. ${lastB ? 'Último backup em ' + esc(fmtDate(lastB)) + '.' : 'Você ainda não fez backup.'} <button class="mini" data-act="backup">Fazer backup</button></div>`;
+    }
+
+    h += `<div class="chips noprint" role="tablist">${periods.map(([k, l]) => `<button class="chip ${ui.period === k ? 'on' : ''}" data-act="period" data-k="${k}">${k === 'custom' && ui.period === 'custom' ? esc(r.label) : l}</button>`).join('')}</div>`;
+    h += `<div class="stats">
+      <div class="stat"><div class="k">Entradas</div><div class="v num in">${esc(fmt(tot.in))}</div><div class="d">${esc(cmp(tot.in, ptot.in))}</div></div>
+      <div class="stat"><div class="k">Saídas</div><div class="v num out">${esc(fmt(tot.out))}</div><div class="d">${esc(cmp(tot.out, ptot.out))}</div></div>
+      <div class="stat"><div class="k">Resultado</div><div class="v num ${tot.net < 0 ? 'out' : ''}">${esc(C.fmtSigned(tot.net))}</div><div class="d">${tot.in ? Math.round((tot.out / tot.in) * 100) + '% da renda gasta' : '—'}</div></div>
+    </div>`;
+
+    const days = Math.round((P.parseYmd(r.to) - P.parseYmd(r.from)) / 864e5) + 1;
+    const cf = days < 14 ? P.ymd(P.addDays(t, -29)) : r.from;
+    const ct = days < 14 ? ts : r.to;
+    h += `<section class="card"><h2>Entradas e saídas <small>${days < 14 ? 'últimos 30 dias' : esc(r.label)}</small></h2>${barsChart(buckets(cf, ct))}</section>`;
+    const sf = days < 14 ? cf : r.from, st = (r.to < ts ? r.to : ts);
+    if (st >= sf) h += `<section class="card"><h2>Evolução do saldo <small>${days < 14 ? 'últimos 30 dias' : esc(r.label)}</small></h2>${lineChart(sampleSeries(C.balanceSeries(S, sf, st)))}</section>`;
+
+    const cats = C.byCategory(S, txs, 'out').slice(0, 5);
+    if (cats.length) {
+      const top = cats[0].value;
+      h += `<section class="card"><h2>Onde foi o dinheiro <small>${esc(r.label)}</small></h2><div class="bars">${cats.map((c) => `<div class="row"><div class="l"><span>${esc(c.name)}</span><b class="num">${esc(fmt(c.value))}</b></div><div class="track"><div class="fill" style="width:${((c.value / top) * 100).toFixed(1)}%;background:${esc(c.color)}"></div></div></div>`).join('')}</div></section>`;
+    }
+
+    const com = C.commitments(S, t, 30);
+    h += `<section class="card"><h2>Próximos compromissos <small>30 dias</small></h2>${com.length ? `<div class="list">${com.slice(0, 5).map(commitmentRow).join('')}</div>` : '<div class="muted" style="font-size:14px">Nada previsto. Cadastre contas fixas em Ajustes › Recorrentes.</div>'}</section>`;
+
+    // fechamentos automáticos
+    const y1 = P.ymd(P.addDays(t, -1));
+    const ws = P.addDays(C.startOfWeek(t), -7);
+    const pm = C.periodRange('mesAnterior', t);
+    const tile = (label, from, to, unit, off) => { const x = C.totals(C.realized(S, from, to, t)); return `<button class="tile" data-act="report" data-u="${unit}" data-o="${off}"><div class="k">${label}</div><div class="v num ${x.net < 0 ? 'out' : ''}">${esc(C.fmtSigned(x.net))}</div><div class="k">${esc(fmt(x.out))} gastos</div></button>`; };
+    h += `<section class="card"><h2>Fechamentos <small>toque para ver</small></h2><div class="tiles">
+      ${tile('Ontem', y1, y1, 'dia', -1)}${tile('Semana passada', P.ymd(ws), P.ymd(P.addDays(ws, 6)), 'semana', -1)}${tile(C.MONTH_NAMES[P.parseYmd(pm.from).getMonth()].replace(/^./, (c) => c.toUpperCase()), pm.from, pm.to, 'mes', -1)}
+    </div></section>`;
+
+    const recent = S.txs.filter((x) => x.date <= ts).sort((a, b) => b.date.localeCompare(a.date) || (b.createdAt || 0) - (a.createdAt || 0)).slice(0, 5);
+    if (recent.length) h += `<section class="card"><h2>Últimos lançamentos <small><button class="mini" data-go="extrato">Ver todos</button></small></h2><div class="list">${recent.map(txRow).join('')}</div></section>`;
+    return h;
+  }
+
+  /* =========================================================
+   * Tela: Extrato
+   * ======================================================= */
+  function viewExtrato() {
+    const ts = todayStr();
+    const q = P.norm(ui.search);
+    const f = ui.filter;
+    let h = header('Extrato', `${S.txs.length} lançamentos`);
+    h += `<label class="f" style="margin-bottom:8px"><input class="inp" type="search" placeholder="Buscar descrição, cliente, categoria…" value="${esc(ui.search)}" data-ui="search" enterkeyhint="search" aria-label="Buscar"></label>`;
+    h += `<div class="chips">${[['todos', 'Todos'], ['in', 'Entradas'], ['out', 'Saídas'], ['transfer', 'Transferências'], ['previstos', 'Previstos']].map(([k, l]) => `<button class="chip ${f === k ? 'on' : ''}" data-act="filter" data-k="${k}">${l}</button>`).join('')}</div>`;
+
+    if (f === 'previstos') {
+      const com = C.commitments(S, today(), 60);
+      const fut = S.txs.filter((x) => x.date > ts && (C.accById(S, x.accountId) || {}).type === 'credito').slice(0, 30);
+      h += `<section class="card"><h2>Compromissos <small>60 dias</small></h2>${com.length ? '<div class="list">' + com.map(commitmentRow).join('') + '</div>' : '<div class="empty">Nada previsto.</div>'}</section>`;
+      if (fut.length) h += `<section class="card"><h2>Parcelas futuras no cartão</h2><div class="list">${fut.sort((a, b) => a.date.localeCompare(b.date)).map(txRow).join('')}</div></section>`;
+      return h;
+    }
+    let list = S.txs.filter((x) => (f === 'todos' || x.kind === f));
+    if (q) list = list.filter((x) => P.norm([x.desc, x.party, x.text, C.catName(S, x.categoryId), accName(x.accountId), fmt(x.amount)].join(' ')).includes(q));
+    list.sort((a, b) => b.date.localeCompare(a.date) || (b.createdAt || 0) - (a.createdAt || 0));
+    if (!list.length) return h + `<div class="empty">${q ? 'Nada encontrado para essa busca.' : 'Nenhum lançamento ainda. Toque em + para registrar.'}</div>`;
+    const shown = list.slice(0, ui.limit);
+    let cur = null, group = [];
+    const flushGroup = () => {
+      if (!group.length) return;
+      const tt = C.totals(group);
+      h += `<div class="day"><span>${esc(C.fmtDateLong(cur))}${cur > ts ? ' · previsto' : ''}</span><span class="num">${tt.in ? '+' + esc(fmt(tt.in)) + ' ' : ''}${tt.out ? '−' + esc(fmt(tt.out)) : ''}</span></div><section class="card" style="padding:4px 16px"><div class="list">${group.map(txRow).join('')}</div></section>`;
+      group = [];
+    };
+    for (const x of shown) { if (x.date !== cur) { flushGroup(); cur = x.date; } group.push(x); }
+    flushGroup();
+    if (list.length > ui.limit) h += `<button class="btn block" data-act="more">Mostrar mais (${list.length - ui.limit})</button>`;
+    return h;
+  }
+
+  /* =========================================================
+   * Tela: Relatórios (fechamento diário, semanal, mensal, anual)
+   * ======================================================= */
+  function repRange() {
+    const t = today(), { unit, offset } = ui.rep;
+    if (unit === 'dia') { const d = P.addDays(t, offset); return { from: P.ymd(d), to: P.ymd(d), label: C.fmtDateLong(P.ymd(d)) }; }
+    if (unit === 'semana') { const s = P.addDays(C.startOfWeek(t), 7 * offset); return { from: P.ymd(s), to: P.ymd(P.addDays(s, 6)), label: `${fmtDate(P.ymd(s))} a ${fmtDate(P.ymd(P.addDays(s, 6)))}` }; }
+    if (unit === 'ano') { const y = t.getFullYear() + offset; return { from: `${y}-01-01`, to: `${y}-12-31`, label: String(y) }; }
+    const s = new Date(t.getFullYear(), t.getMonth() + offset, 1), e = new Date(t.getFullYear(), t.getMonth() + offset + 1, 0);
+    return { from: P.ymd(s), to: P.ymd(e), label: C.monthLabel(P.ymd(s).slice(0, 7)).replace(/^./, (c) => c.toUpperCase()) };
+  }
+  function viewRelatorios() {
+    const rr = repRange();
+    const r = C.report(S, rr.from, rr.to, today());
+    const unitL = { dia: 'Diário', semana: 'Semanal', mes: 'Mensal', ano: 'Anual' }[ui.rep.unit];
+    let h = header('Relatórios', 'Fechamento ' + unitL.toLowerCase());
+    h += `<div class="seg noprint">${[['dia', 'Dia'], ['semana', 'Semana'], ['mes', 'Mês'], ['ano', 'Ano']].map(([k, l]) => `<button class="${ui.rep.unit === k ? 'on' : ''}" data-act="repUnit" data-k="${k}">${l}</button>`).join('')}</div>`;
+    h += `<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px"><button class="iconbtn noprint" data-act="repNav" data-k="-1" aria-label="Anterior">${I.left}</button><b style="font-size:18px">${esc(rr.label)}</b><button class="iconbtn noprint" data-act="repNav" data-k="1" aria-label="Próximo" ${ui.rep.offset >= 0 ? 'disabled style="opacity:.3"' : ''}>${I.right}</button></div>`;
+    h += `<div id="report">`;
+    h += `<div class="stats">
+      <div class="stat"><div class="k">Recebido</div><div class="v num in">${esc(fmt(r.in))}</div><div class="d">antes: ${esc(fmt(r.prev.in))}</div></div>
+      <div class="stat"><div class="k">Gasto</div><div class="v num out">${esc(fmt(r.out))}</div><div class="d">antes: ${esc(fmt(r.prev.out))}</div></div>
+      <div class="stat"><div class="k">Resultado</div><div class="v num ${r.net < 0 ? 'out' : ''}">${esc(C.fmtSigned(r.net))}</div><div class="d">antes: ${esc(C.fmtSigned(r.prev.net))}</div></div>
+    </div>`;
+    h += `<section class="card"><div class="grid2"><div><div class="muted" style="font-size:13px">Renda comprometida</div><div style="font-size:26px;font-weight:700" class="num">${r.committed == null ? '—' : String(r.committed).replace('.', ',') + '%'}</div><div class="muted" style="font-size:12px">saídas ÷ entradas</div></div><div><div class="muted" style="font-size:13px">Saldo ao final</div><div style="font-size:26px;font-weight:700" class="num">${esc(fmt(r.endBalance))}</div><div class="muted" style="font-size:12px">${r.count} lançamentos</div></div></div></section>`;
+    if (!r.count) h += `<div class="empty">Nenhum lançamento neste período.</div>`;
+    if (r.categories.length) {
+      const top = r.categories[0].value;
+      h += `<section class="card"><h2>Principais categorias de gasto</h2><div class="bars">${r.categories.slice(0, 8).map((c) => `<div class="row"><div class="l"><span>${esc(c.name)}</span><span class="num"><b>${esc(fmt(c.value))}</b> <span class="muted">${Math.round((c.value / r.out) * 100)}%</span></span></div><div class="track"><div class="fill" style="width:${((c.value / top) * 100).toFixed(1)}%;background:${esc(c.color)}"></div></div></div>`).join('')}</div></section>`;
+    }
+    if (r.biggest.length) h += `<section class="card"><h2>Maiores despesas</h2><div class="list">${r.biggest.map(txRow).join('')}</div></section>`;
+    if (r.incomeCats.length) {
+      h += `<section class="card"><h2>Principais fontes de receita</h2><div class="list">${r.sources.slice(0, 6).map((s) => `<div class="item"><span class="main"><div class="t">${esc(s.name)}</div></span><span class="amt num in">${esc(fmt(s.value))}</span></div>`).join('')}</div>
+        <div class="muted" style="font-size:13px;margin-top:8px">Por categoria: ${r.incomeCats.map((c) => `${esc(c.name)} ${esc(fmt(c.value))}`).join(' · ')}</div></section>`;
+    }
+    if (ui.rep.unit === 'mes' || ui.rep.unit === 'ano') {
+      h += `<section class="card"><h2>Comparação com meses anteriores</h2>${barsChart(r.months.map((m) => ({ label: m.label, in: m.in, out: m.out })))}
+        <div class="list" style="margin-top:8px">${r.months.slice().reverse().map((m) => `<div class="item"><span class="main"><div class="t">${esc(C.monthLabel(m.key))}</div><div class="s">+${esc(fmt(m.in))} · −${esc(fmt(m.out))}</div></span><span class="amt num ${m.net < 0 ? 'out' : ''}">${esc(C.fmtSigned(m.net))}</span></div>`).join('')}</div></section>`;
+      h += `<section class="card"><h2>Evolução financeira <small>saldo no fim de cada mês</small></h2>${lineChart(r.months.map((m) => ({ label: m.label, value: m.balance })))}</section>`;
+    } else if (r.count) {
+      h += `<section class="card"><h2>Entradas e saídas</h2>${barsChart(buckets(rr.from, rr.to))}</section>`;
+    }
+    h += `</div><div class="btns noprint"><button class="btn" data-act="pdf">Exportar PDF</button><button class="btn" data-act="csvPeriod">Exportar planilha</button></div>`;
+    return h;
+  }
+
+  /* =========================================================
+   * Tela: Assistente
+   * ======================================================= */
+  const SUGGESTIONS = ['Quanto gastei com alimentação este mês?', 'Qual foi minha maior despesa?', 'Quanto sobrou neste mês?', 'Quanto posso gastar até o final do mês?', 'Compare meus gastos de novembro e dezembro', 'Quais contas vencem nos próximos dias?'];
+  function msgHtml(m) {
+    if (m.me) return `<div class="msg me">${esc(m.text)}</div>`;
+    const rows = (m.rows || []).map((r) => r.ask ? `<div><button data-act="askq" data-q="${esc(r.label)}">${esc(r.label)}</button></div>` : `<div><span>${esc(r.label)}${r.note ? `<em>${esc(r.note)}</em>` : ''}</span><b>${esc(r.value)}</b></div>`).join('');
+    return `<div class="msg bot">${esc(m.text)}${rows ? `<div class="rows">${rows}</div>` : ''}</div>`;
+  }
+  function viewAssistente() {
+    let h = header('Assistente', 'Pergunte ou registre');
+    h += '<div class="chat" id="chat">';
+    if (!S.chat.length) {
+      h += msgHtml({ text: 'Posso registrar lançamentos (“gastei 32 no almoço”) e responder perguntas usando só o que está registrado aqui. Alguns exemplos:', rows: SUGGESTIONS.map((q) => ({ label: q, ask: true })) });
+    }
+    h += S.chat.map(msgHtml).join('') + '</div>';
+    h += `<div class="chatbar"><div class="composer"><button class="mic" data-act="chatVoice" aria-label="Falar">${I.mic}</button><textarea class="inp" id="chatIn" rows="1" placeholder="Pergunte ou registre…" enterkeyhint="send" aria-label="Mensagem"></textarea><button class="send" data-act="chatSend" aria-label="Enviar">${I.send}</button></div></div>`;
+    return h;
+  }
+  const QUESTION_RE = /^(quanto|quantos|quantas|qual|quais|compar|onde|como|quando|o que|mostr|list|me diga|meu saldo|saldo|tenho|devo|posso|resumo)/;
+  function looksLikeCommand(text) {
+    const n = P.norm(text);
+    if (text.trim().endsWith('?') || QUESTION_RE.test(n)) return false;
+    const r = parseText(text);
+    return r.amount != null && !r.issues.includes('tipo');
+  }
+  function pushChat(m) { S.chat.push(m); if (S.chat.length > 80) S.chat = S.chat.slice(-80); save(); }
+  async function chatSend(text) {
+    text = (text || '').trim();
+    if (!text) return;
+    pushChat({ me: true, text });
+    if (looksLikeCommand(text)) {
+      const res = await submitPhrase(text, { fromChat: true });
+      pushChat({ text: res });
+    } else {
+      const a = C.answer(text, S, today());
+      pushChat({ text: a.text, rows: a.rows });
+    }
+    if (ui.view === 'assistente') { render(); scrollChat(); }
+  }
+  const scrollChat = () => requestAnimationFrame(() => window.scrollTo({ top: document.body.scrollHeight }));
+
+  /* =========================================================
+   * Tela: Ajustes (contas, categorias, recorrentes, dados, segurança)
+   * ======================================================= */
+  function viewMais() {
+    const t = today();
+    let h = `<header class="top"><div><div class="sub">Fluxo ${VERSION}</div><h1>Ajustes</h1></div><button class="iconbtn" data-go="inicio" aria-label="Voltar">${I.x}</button></header>`;
+    // contas
+    h += `<section class="card"><h2>Contas e cartões <small><button class="mini" data-act="accNew">Adicionar</button></small></h2><div class="list">`;
+    for (const a of S.accounts) {
+      const isCard = a.type === 'credito';
+      const val = isCard ? C.cardFaturas(S, a, t).debt : C.accountBalance(S, a, todayStr());
+      h += `<button class="item" data-act="accEdit" data-id="${esc(a.id)}"><span class="dot" style="background:${isCard ? 'var(--tr)' : '#495057'}">${esc(initials(a.name))}</span><span class="main"><div class="t">${esc(a.name)}${a.archived ? ' <span class="tag">arquivada</span>' : ''}${a.id === S.settings.defaultAccountId ? ' <span class="tag">padrão</span>' : ''}</div><div class="s">${esc(TYPE_LABEL[a.type] || a.type)}${a.institution ? ' · ' + esc(a.institution) : ''}${isCard ? ` · fecha dia ${a.closingDay} · vence dia ${a.dueDay}` : ''}</div></span><span class="amt num ${isCard && val ? 'out' : val < 0 ? 'out' : ''}">${isCard ? (val ? '−' + esc(fmt(val)) : esc(fmt(0))) + '<small>a pagar</small>' : esc(fmt(val))}</span></button>`;
+    }
+    h += `</div></section>`;
+    // recorrentes
+    h += `<section class="card"><h2>Recorrentes <small><button class="mini" data-act="recNew">Adicionar</button></small></h2>`;
+    if (!S.recurring.length) h += '<div class="muted" style="font-size:14px">Aluguel, internet, salário, assinaturas… Cadastre para ver a previsão e os vencimentos.</div>';
+    else h += '<div class="list">' + S.recurring.map((r) => `<button class="item" data-act="recEdit" data-id="${esc(r.id)}"><span class="dot" style="background:${esc((catOf(r.categoryId) || {}).color || '#868e96')}">${esc(initials(r.desc))}</span><span class="main"><div class="t">${esc(r.desc)}${r.active === false ? ' <span class="tag">pausado</span>' : ''}</div><div class="s">Todo dia ${r.day} · ${esc(accName(r.accountId))}${r.end ? ' · até ' + esc(r.end.split('-').reverse().join('/')) : ''}</div></span><span class="amt num ${r.kind === 'in' ? 'in' : 'out'}">${r.kind === 'in' ? '+' : '−'}${esc(fmt(r.amount))}</span></button>`).join('') + '</div>';
+    if (S.recurring.length) h += `<button class="btn block" style="margin-top:10px" data-act="ics">Adicionar lembretes ao Calendário</button>`;
+    h += `</section>`;
+    // categorias
+    h += `<section class="card"><h2>Categorias <small><button class="mini" data-act="catNew">Adicionar</button></small></h2>`;
+    for (const kind of ['out', 'in']) {
+      h += `<div class="muted" style="font-size:13px;margin:6px 0">${kind === 'out' ? 'Despesas' : 'Receitas'}</div><div class="examples" style="margin:0 0 8px">${S.categories.filter((c) => c.kind === kind).map((c) => `<button data-act="catEdit" data-id="${esc(c.id)}"><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${esc(c.color)};margin-right:6px"></span>${esc(c.name)}</button>`).join('')}</div>`;
+    }
+    const learned = Object.keys((S.learn && S.learn.words) || {}).length;
+    h += `<div class="muted" style="font-size:13px">O Fluxo aprendeu ${learned} palavra${learned === 1 ? '' : 's'} com suas correções. Isso fica só no aparelho.${learned ? ' <button class="mini" data-act="forget">Esquecer</button>' : ''}</div></section>`;
+    // preferências
+    const tog = (k, label, sub) => `<div class="switch"><div>${label}<small>${sub}</small></div><button class="tog ${S.settings[k] ? 'on' : ''}" role="switch" aria-checked="${!!S.settings[k]}" data-act="toggle" data-k="${k}" aria-label="${esc(label)}"></button></div>`;
+    h += `<section class="card"><h2>Preferências</h2>
+      <label class="f"><span>Seu nome</span><input class="inp" data-set="name" value="${esc(S.settings.name)}" placeholder="Como quer ser chamado" autocomplete="given-name"></label>
+      <label class="f"><span>Conta padrão para lançamentos</span><select class="inp" data-set="defaultAccountId">${activeAccounts().filter((a) => a.type !== 'credito').map((a) => `<option value="${esc(a.id)}" ${a.id === S.settings.defaultAccountId ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label>
+      ${tog('autoSave', 'Lançamento automático', 'Salva direto quando a frase é clara; pede confirmação quando há dúvida')}
+      ${tog('quickStart', 'Abrir já no lançamento', 'Ao tocar no ícone, o app abre pronto para escrever ou falar')}
+    </section>`;
+    // segurança
+    h += `<section class="card"><h2>Segurança</h2>${tog('lock', 'Bloquear com Face ID', 'Pede Face ID (ou código) ao abrir e ao voltar ao app')}
+      <div class="muted" style="font-size:13px;margin-top:8px">O bloqueio impede que alguém com seu iPhone desbloqueado veja os valores. Os dados ficam no armazenamento do app, protegidos pela criptografia do próprio iPhone.</div></section>`;
+    // dados
+    h += `<section class="card"><h2>Seus dados</h2>
+      <div class="muted" style="font-size:14px;margin-bottom:10px">${S.txs.length} lançamentos guardados neste iPhone. ${S.settings.lastBackup ? 'Último backup: ' + esc(fmtDate(S.settings.lastBackup)) + '.' : 'Nenhum backup ainda.'}</div>
+      <div class="btns"><button class="btn" data-act="backup">Fazer backup</button><button class="btn" data-act="restore">Restaurar</button></div>
+      <div class="btns"><button class="btn" data-act="csvAll">Exportar planilha</button><button class="btn danger" data-act="wipe">Apagar tudo</button></div>
+      <input type="file" id="restoreFile" accept=".json,application/json" hidden>
+    </section>`;
+    h += `<section class="card"><h2>Sobre o Fluxo</h2><div class="muted" style="font-size:14px">
+      Funciona sem internet e sem servidores: o interpretador de frases, os cálculos e o assistente rodam no próprio iPhone. Nada é enviado para fora.<br><br>
+      Limites de um app web no iPhone: não existe widget na tela de início, a Siri não abre o app com uma frase e lembretes de vencimento vão para o app Calendário (botão em Recorrentes).
+    </div></section>`;
+    return h;
+  }
+
+  /* =========================================================
+   * Renderização e navegação
+   * ======================================================= */
+  const VIEWS = { inicio: viewInicio, extrato: viewExtrato, relatorios: viewRelatorios, assistente: viewAssistente, mais: viewMais };
+  function render() {
+    if (!S) return;
+    const y = window.scrollY;
+    app.innerHTML = VIEWS[ui.view]();
+    document.querySelectorAll('nav.tabs [data-go]').forEach((b) => b.classList.toggle('on', b.dataset.go === ui.view));
+    return y;
+  }
+  function go(v, keepScroll) {
+    if (!VIEWS_OK.includes(v)) v = 'inicio';
+    ui.view = v;
+    if (location.hash !== '#' + v) history.replaceState(null, '', '#' + v);
+    render();
+    if (!keepScroll) window.scrollTo(0, 0);
+    if (v === 'assistente') scrollChat();
+  }
+  const rerender = () => { const y = window.scrollY; render(); window.scrollTo(0, y); };
+
+  /* =========================================================
+   * Lançamento rápido: texto e voz
+   * ======================================================= */
+  const parseText = (text) => P.parse(text, { today: today(), accounts: activeAccounts(), categories: S.categories, learn: S.learn, defaultAccountId: S.settings.defaultAccountId });
+
+  function openQuick(prefill = '', autoVoice = false) {
+    const ex = ['gastei 45 na padaria', 'recebi 500 do cliente João', 'paguei 120 de combustível no débito', 'jantar 80 ontem no cartão', 'comprei tênis 600 em 3x', 'transferi 300 para a poupança'];
+    openSheet(`<h3>Novo lançamento <button class="iconbtn" data-act="close" aria-label="Fechar">${I.x}</button></h3>
+      <div class="composer"><textarea class="inp" id="qIn" rows="2" placeholder="Ex.: gastei 45 na padaria" enterkeyhint="done" aria-label="Frase do lançamento">${esc(prefill)}</textarea><button class="send" data-act="qSend" aria-label="Interpretar">${I.send}</button></div>
+      <button class="mic big" data-act="qVoice" aria-label="Falar">${I.mic}</button>
+      <div class="hint" id="qHint">Toque no microfone e fale, ou escreva como numa conversa.</div>
+      <div class="examples">${ex.map((e) => `<button data-act="qEx" data-v="${esc(e)}">${esc(e)}</button>`).join('')}</div>
+      <div class="btns" style="margin-top:16px"><button class="btn" data-act="new" data-k="in"><span class="in">${I.plus}</span>Entrada</button><button class="btn" data-act="new" data-k="out"><span class="out">${I.minus}</span>Saída</button><button class="btn" data-act="new" data-k="transfer"><span class="tr">${I.swap}</span>Transf.</button></div>`);
+    const ta = sheetEl.querySelector('#qIn');
+    ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submitPhrase(ta.value); } });
+    if (autoVoice) startQuickVoice(); else setTimeout(() => ta.focus(), 260);
+  }
+
+  let stopVoice = null;
+  function listen(btn, onText, onDone) {
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) return false;
+    if (stopVoice) { stopVoice(); return true; }
+    let rec;
+    try { rec = new SR(); } catch (e) { return false; }
+    rec.lang = 'pt-BR'; rec.interimResults = true; rec.continuous = false; rec.maxAlternatives = 1;
+    let finalText = '', ended = false;
+    rec.onresult = (e) => { let txt = ''; for (const r of e.results) txt += r[0].transcript; finalText = txt; onText(txt); };
+    rec.onerror = (e) => {
+      if (e.error === 'not-allowed' || e.error === 'service-not-allowed') toast('Permita Microfone e Reconhecimento de Fala para o Safari em Ajustes. Enquanto isso, use o microfone do teclado.');
+      else if (e.error !== 'aborted' && e.error !== 'no-speech') toast('Não consegui ouvir agora. Use o microfone do teclado.');
+    };
+    rec.onend = () => { if (ended) return; ended = true; btn && btn.classList.remove('live'); stopVoice = null; if (finalText.trim()) onDone(finalText.trim()); };
+    stopVoice = () => { try { rec.stop(); } catch (e) { /* já parou */ } };
+    try { rec.start(); } catch (e) { stopVoice = null; return false; }
+    btn && btn.classList.add('live');
+    return true;
+  }
+  function keyboardDictationHint(input) {
+    input.focus();
+    toast('Toque no microfone do teclado e fale a frase.');
+  }
+  function startQuickVoice() {
+    const ta = sheetEl && sheetEl.querySelector('#qIn');
+    const btn = sheetEl && sheetEl.querySelector('[data-act="qVoice"]');
+    if (!ta) return;
+    const hint = sheetEl.querySelector('#qHint');
+    const ok = listen(btn, (t) => { ta.value = t; if (hint) hint.textContent = 'Ouvindo… toque de novo para parar.'; }, (t) => submitPhrase(t));
+    if (ok && hint) hint.textContent = 'Ouvindo… fale a frase.';
+    if (!ok) keyboardDictationHint(ta);
+  }
+
+  // Interpreta a frase e salva direto ou abre a confirmação
+  async function submitPhrase(text, { fromChat = false } = {}) {
+    text = (text || '').trim();
+    if (!text) { toast('Escreva ou fale uma frase.'); return ''; }
+    const r = parseText(text);
+    const d = draftFromParse(r);
+    const clear = S.settings.autoSave && !r.needsReview && !r.issues.includes('categoria') && r.amount;
+    if (clear && !findDuplicate(d)) {
+      const ids = commit(d);
+      closeSheet();
+      const msg = `${d.kind === 'in' ? 'Entrada' : d.kind === 'out' ? 'Saída' : 'Transferência'} registrada: ${d.desc} ${fmt(d.amount)}`;
+      toast(msg, { label: 'Desfazer', fn: () => undo(ids) });
+      rerender();
+      return msg + ` (${C.catName(S, d.categoryId)}, ${fmtDate(d.date)}).`;
+    }
+    openForm(d, { mode: 'new', issues: r.issues });
+    return fromChat ? 'Abri o lançamento para você conferir e salvar.' : '';
+  }
+  function draftFromParse(r) {
+    return {
+      kind: r.kind, amount: r.amount, date: r.date, desc: r.desc, party: r.party, categoryId: r.categoryId, method: r.method || '',
+      accountId: r.accountId || S.settings.defaultAccountId, toAccountId: r.toAccountId || '', installments: r.installments || 1,
+      text: r.text, _suggested: r.categoryId, repeat: false,
+    };
+  }
+  function blankDraft(kind) {
+    const def = activeAccounts().find((a) => a.id === S.settings.defaultAccountId) || activeAccounts()[0];
+    const cat = S.categories.find((c) => c.kind === (kind === 'in' ? 'in' : 'out'));
+    const other = activeAccounts().find((a) => a.id !== (def && def.id));
+    return { kind, amount: null, date: todayStr(), desc: '', party: '', categoryId: kind === 'transfer' ? null : cat && cat.id, method: kind === 'in' ? 'pix' : '', accountId: def && def.id, toAccountId: kind === 'transfer' && other ? other.id : '', installments: 1, text: '', _suggested: null, repeat: false };
+  }
+
+  /* =========================================================
+   * Formulário de confirmação / edição
+   * ======================================================= */
+  const ISSUE_MSG = { valor: 'Não identifiquei o valor.', tipo: 'Não sei se é entrada ou saída — confira o tipo.', data: 'Confira a data: presumi a mais provável.', categoria: 'Não reconheci a categoria — escolha uma e eu aprendo.', cartao: 'Cadastre um cartão de crédito em Ajustes para separar a fatura.' };
+  let formCtx = null;
+  function openForm(draft, ctx = {}) {
+    ui.draft = { ...draft };
+    formCtx = { mode: ctx.mode || 'new', id: ctx.id || null, issues: ctx.issues || [] };
+    const html = formHtml();
+    if (sheetEl) setSheet(html); else openSheet(html);
+  }
+  function formHtml() {
+    const d = ui.draft, issues = formCtx.issues;
+    const isT = d.kind === 'transfer';
+    const accs = activeAccounts();
+    const acc = C.accById(S, d.accountId);
+    const flag = (k) => (issues.includes(k) ? ' flag' : '');
+    const cats = S.categories.filter((c) => c.kind === d.kind);
+    const editing = formCtx.mode === 'edit';
+    const tx = editing ? S.txs.find((x) => x.id === formCtx.id) : null;
+    let h = `<h3>${editing ? 'Editar lançamento' : 'Confirmar lançamento'} <button class="iconbtn" data-act="close" aria-label="Fechar">${I.x}</button></h3>`;
+    if (d.text) h += `<div class="muted" style="font-size:14px;margin:-6px 0 12px">“${esc(d.text)}”</div>`;
+    const msgs = issues.map((i) => ISSUE_MSG[i]).filter(Boolean);
+    if (msgs.length) h += `<div class="notice">${msgs.map(esc).join('<br>')}</div>`;
+    h += `<div class="seg">${[['out', 'Saída'], ['in', 'Entrada'], ['transfer', 'Transferência']].map(([k, l]) => `<button class="${d.kind === k ? 'on' : ''}" data-act="fKind" data-k="${k}">${l}</button>`).join('')}</div>`;
+    h += `<label class="f"><span>${d.installments > 1 ? 'Valor total da compra' : 'Valor'}</span><input class="inp money num${flag('valor')}" data-k="amount" inputmode="decimal" placeholder="0,00" value="${esc(moneyInput(d.amount))}" autocomplete="off"></label>`;
+    if (isT) {
+      h += `<div class="grid2"><label class="f"><span>De</span><select class="inp" data-k="accountId">${accs.map((a) => `<option value="${esc(a.id)}" ${a.id === d.accountId ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label>
+        <label class="f"><span>Para</span><select class="inp${flag('cartao')}" data-k="toAccountId">${accs.map((a) => `<option value="${esc(a.id)}" ${a.id === d.toAccountId ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label></div>`;
+      h += `<div class="muted" style="font-size:13px;margin:-4px 0 12px">Transferências entre suas contas (e pagamento de fatura) não contam como receita nem despesa.</div>`;
+      h += `<label class="f"><span>Descrição</span><input class="inp" data-k="desc" value="${esc(d.desc)}" placeholder="Ex.: Reserva de emergência"></label>`;
+    } else {
+      h += `<label class="f"><span>Descrição</span><input class="inp" data-k="desc" value="${esc(d.desc)}" placeholder="${d.kind === 'in' ? 'Ex.: Serviço de instalação' : 'Ex.: Padaria'}"></label>`;
+      h += `<label class="f"><span>${d.kind === 'in' ? 'Cliente ou pagador' : 'Estabelecimento ou destinatário'}</span><input class="inp" data-k="party" value="${esc(d.party)}" placeholder="Opcional"></label>`;
+      h += `<label class="f"><span>Categoria</span><select class="inp${flag('categoria')}" data-k="categoryId">${cats.map((c) => `<option value="${esc(c.id)}" ${c.id === d.categoryId ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></label>`;
+    }
+    h += `<div class="grid2"><label class="f"><span>Data</span><input class="inp${flag('data')}" type="date" data-k="date" value="${esc(d.date)}"></label>`;
+    if (!isT) h += `<label class="f"><span>Conta</span><select class="inp" data-k="accountId">${accs.map((a) => `<option value="${esc(a.id)}" ${a.id === d.accountId ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label></div>`;
+    else h += `<label class="f"><span>Forma</span><select class="inp" data-k="method">${['transferencia', 'pix', 'dinheiro', 'boleto'].map((m) => `<option value="${m}" ${m === d.method ? 'selected' : ''}>${C.METHOD_LABEL[m]}</option>`).join('')}</select></label></div>`;
+    if (!isT) {
+      const methods = d.kind === 'in' ? ['pix', 'transferencia', 'dinheiro', 'boleto'] : ['pix', 'credito', 'debito', 'dinheiro', 'transferencia', 'boleto'];
+      h += `<div class="grid2"><label class="f"><span>${d.kind === 'in' ? 'Recebido via' : 'Pago com'}</span><select class="inp" data-k="method"><option value="">—</option>${methods.map((m) => `<option value="${m}" ${m === d.method ? 'selected' : ''}>${C.METHOD_LABEL[m]}</option>`).join('')}</select></label>`;
+      if (d.kind === 'out' && acc && acc.type === 'credito' && !editing) h += `<label class="f"><span>Parcelas</span><input class="inp" type="number" min="1" max="48" inputmode="numeric" data-k="installments" value="${d.installments || 1}"></label></div>`;
+      else h += '<div></div></div>';
+      if (d.kind === 'out' && d.method === 'credito' && acc && acc.type !== 'credito') h += `<div class="notice">Escolha a conta do cartão de crédito para a compra entrar na fatura (e não descontar do saldo agora).${S.accounts.some((a) => a.type === 'credito') ? '' : ' Cadastre o cartão em Ajustes › Contas.'}</div>`;
+      if (acc && acc.type === 'credito' && d.date && d.kind === 'out') {
+        const f = C.faturaOf(acc, d.date);
+        h += `<div class="muted" style="font-size:13px;margin:-4px 0 12px">Entra na fatura que vence em ${esc(fmtDate(f.due))}${d.installments > 1 ? `; ${d.installments} parcelas de ${esc(fmt(Math.floor((d.amount || 0) / d.installments)))}` : ''}. O pagamento da fatura depois é uma transferência, não outra despesa.</div>`;
+      }
+      if (!editing && !(tx && tx.recurringId) && !d.recurringId) h += `<div class="switch" style="border:0;padding-top:0"><div>Repetir todo mês<small>Cria uma recorrência com lembrete e previsão</small></div><button class="tog ${d.repeat ? 'on' : ''}" role="switch" aria-checked="${!!d.repeat}" data-act="fRepeat" aria-label="Repetir todo mês"></button></div>`;
+    }
+    if (d.date > todayStr()) h += `<div class="muted" style="font-size:13px;margin-bottom:10px">Data futura: fica como previsto e só entra no saldo nesse dia.</div>`;
+    if (tx && tx.installment) h += `<div class="muted" style="font-size:13px;margin-bottom:10px">Parcela ${tx.installment.n} de ${tx.installment.total}. Alterações valem só para esta parcela.</div>`;
+    h += `<div class="btns">${editing ? `<button class="btn danger" data-act="fDelete">Excluir</button>` : '<button class="btn" data-act="close">Cancelar</button>'}<button class="btn primary" data-act="fSave">Salvar</button></div>`;
+    return h;
+  }
+  function readForm() {
+    if (!sheetEl) return;
+    sheetEl.querySelectorAll('[data-k]').forEach((el) => {
+      const k = el.dataset.k;
+      if (k === 'amount') ui.draft.amount = parseMoney(el.value);
+      else if (k === 'installments') ui.draft.installments = Math.max(1, Math.min(48, parseInt(el.value, 10) || 1));
+      else ui.draft[k] = el.value;
+    });
+  }
+  function refreshForm() { readForm(); const y = sheetEl.scrollTop; setSheet(formHtml()); sheetEl.scrollTop = y; }
+
+  function findDuplicate(d, ignoreId) {
+    return S.txs.find((t) => t.id !== ignoreId && t.kind === d.kind && t.amount === d.amount && t.date === d.date &&
+      (t.categoryId === d.categoryId || P.norm(t.desc) === P.norm(d.desc)));
+  }
+  // Grava o rascunho; retorna os ids criados (para desfazer)
+  function commit(d) {
+    const now = Date.now();
+    const base = { kind: d.kind, desc: (d.desc || '').trim(), party: (d.party || '').trim(), categoryId: d.kind === 'transfer' ? null : d.categoryId, method: d.method || null, accountId: d.accountId, toAccountId: d.kind === 'transfer' ? d.toAccountId : null, text: d.text || '', createdAt: now };
+    if (!base.desc) base.desc = d.kind === 'transfer' ? `${accName(d.accountId)} → ${accName(d.toAccountId)}` : C.catName(S, d.categoryId);
+    const ids = [];
+    // aprendizado: só quando você corrige a sugestão
+    if (d.kind !== 'transfer' && d.categoryId && d.categoryId !== d._suggested) P.learnFrom(S.learn, [base.desc, base.party].join(' ').trim(), d.kind, d.categoryId);
+    let recurringId = d.recurringId || null, refMonth = d.refMonth || null;
+    if (d.repeat && d.kind !== 'transfer') {
+      recurringId = uid(); refMonth = d.date.slice(0, 7);
+      S.recurring.push({ id: recurringId, kind: d.kind, amount: d.amount, desc: base.desc, party: base.party, categoryId: d.categoryId, accountId: d.accountId, method: d.method, day: P.parseYmd(d.date).getDate(), start: refMonth, end: null, active: true });
+    }
+    const n = d.kind === 'out' && (C.accById(S, d.accountId) || {}).type === 'credito' ? (d.installments || 1) : 1;
+    if (n > 1) {
+      const group = uid(), per = Math.floor(d.amount / n), rest = d.amount - per * n;
+      for (let i = 0; i < n; i++) {
+        const id = uid();
+        S.txs.push({ ...base, id, amount: per + (i === 0 ? rest : 0), date: addMonths(d.date, i), installment: { n: i + 1, total: n, group, totalAmount: d.amount } });
+        ids.push(id);
+      }
+    } else {
+      const id = uid();
+      S.txs.push({ ...base, id, amount: d.amount, date: d.date, recurringId, refMonth });
+      ids.push(id);
+    }
+    save();
+    return { ids, recurringId: d.repeat ? recurringId : null };
+  }
+  function undo(res) {
+    S.txs = S.txs.filter((t) => !res.ids.includes(t.id));
+    if (res.recurringId) S.recurring = S.recurring.filter((r) => r.id !== res.recurringId);
+    save(); rerender(); toast('Lançamento desfeito.');
+  }
+  async function saveForm() {
+    readForm();
+    const d = ui.draft;
+    if (!d.amount || d.amount <= 0) { formCtx.issues = [...new Set([...formCtx.issues, 'valor'])]; refreshForm(); toast('Informe o valor.'); return; }
+    if (!d.date) { toast('Informe a data.'); return; }
+    if (d.kind === 'transfer' && (!d.toAccountId || d.toAccountId === d.accountId)) { toast('Escolha contas diferentes de origem e destino.'); return; }
+    if (d.kind !== 'transfer' && !d.categoryId) { toast('Escolha a categoria.'); return; }
+    if (formCtx.mode === 'edit') {
+      const t = S.txs.find((x) => x.id === formCtx.id);
+      if (!t) return closeSheet();
+      if (d.kind !== 'transfer' && d.categoryId !== t.categoryId) P.learnFrom(S.learn, [d.desc, d.party].join(' ').trim(), d.kind, d.categoryId);
+      Object.assign(t, { kind: d.kind, amount: d.amount, date: d.date, desc: d.desc.trim(), party: (d.party || '').trim(), categoryId: d.kind === 'transfer' ? null : d.categoryId, method: d.method || null, accountId: d.accountId, toAccountId: d.kind === 'transfer' ? d.toAccountId : null, updatedAt: Date.now() });
+      save(); closeSheet(); rerender(); toast('Lançamento atualizado.');
+      return;
+    }
+    const dup = findDuplicate(d);
+    if (dup && !(await ask(`Já existe um lançamento igual em ${fmtDate(dup.date)}: ${dup.desc} ${fmt(dup.amount)}. Salvar mesmo assim?`, { ok: 'Salvar' }))) return;
+    const res = commit(d);
+    closeSheet();
+    rerender();
+    toast(`${d.kind === 'in' ? 'Entrada' : d.kind === 'out' ? 'Saída' : 'Transferência'} salva: ${fmt(d.amount)}`, { label: 'Desfazer', fn: () => undo(res) });
+  }
+  async function deleteTx() {
+    const t = S.txs.find((x) => x.id === formCtx.id);
+    if (!t) return;
+    if (t.installment) {
+      const all = S.txs.filter((x) => x.installment && x.installment.group === t.installment.group);
+      const ok = await ask(`Esta compra tem ${all.length} parcelas. Excluir todas?`, { ok: 'Excluir todas', cancel: 'Só esta', danger: true });
+      const ids = ok ? all.map((x) => x.id) : [t.id];
+      const backup = S.txs.filter((x) => ids.includes(x.id));
+      S.txs = S.txs.filter((x) => !ids.includes(x.id));
+      save(); closeSheet(); rerender();
+      toast(ok ? 'Parcelas excluídas.' : 'Parcela excluída.', { label: 'Desfazer', fn: () => { S.txs.push(...backup); save(); rerender(); } });
+      return;
+    }
+    S.txs = S.txs.filter((x) => x.id !== t.id);
+    save(); closeSheet(); rerender();
+    toast('Lançamento excluído.', { label: 'Desfazer', fn: () => { S.txs.push(t); save(); rerender(); } });
+  }
+  function editTx(id) {
+    const t = S.txs.find((x) => x.id === id);
+    if (!t) return;
+    openForm({ kind: t.kind, amount: t.amount, date: t.date, desc: t.desc, party: t.party || '', categoryId: t.categoryId, method: t.method || '', accountId: t.accountId, toAccountId: t.toAccountId || '', installments: 1, text: t.text || '', _suggested: t.categoryId, recurringId: t.recurringId }, { mode: 'edit', id });
+  }
+
+  /* =========================================================
+   * Contas, categorias e recorrentes
+   * ======================================================= */
+  function accountForm(a) {
+    const isNew = !a;
+    a = a || { id: '', name: '', type: 'corrente', institution: '', initialBalance: 0, closingDay: 1, dueDay: 10 };
+    const isCard = a.type === 'credito';
+    let extra = '';
+    if (!isNew && isCard) {
+      const cf = C.cardFaturas(S, a, today());
+      const open = cf.list.filter((f) => f.remaining > 0 || f.status === 'aberta').slice(0, 4);
+      extra = `<div class="card" style="background:var(--card2)"><h2>Faturas</h2>${open.length ? open.map((f) => `<div class="switch"><div>Vence ${esc(fmtDate(f.due))}<small>${f.status === 'aberta' ? 'aberta, fecha ' + esc(fmtDate(f.closing)) : f.status}</small></div><b class="num">${esc(fmt(f.remaining))}</b></div>`).join('') : '<div class="muted">Sem faturas em aberto.</div>'}
+      ${cf.debt ? `<button class="btn primary block" style="margin-top:10px" data-act="payCard" data-id="${esc(a.id)}" data-v="${(cf.next || {}).remaining || cf.debt}">Pagar fatura</button>` : ''}</div>`;
+    }
+    openSheet(`<h3>${isNew ? 'Nova conta' : esc(a.name)} <button class="iconbtn" data-act="close" aria-label="Fechar">${I.x}</button></h3>${extra}
+      <form id="accForm">
+      <label class="f"><span>Nome</span><input class="inp" name="name" required value="${esc(a.name)}" placeholder="Ex.: Nubank, Itaú, Carteira"></label>
+      <div class="grid2"><label class="f"><span>Tipo</span><select class="inp" name="type">${Object.entries(TYPE_LABEL).map(([k, l]) => `<option value="${k}" ${k === a.type ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+      <label class="f"><span>Instituição</span><input class="inp" name="institution" value="${esc(a.institution || '')}" placeholder="Opcional"></label></div>
+      <label class="f"><span id="ibl">${isCard ? 'Fatura em aberto hoje (opcional)' : 'Saldo antes de começar a usar o Fluxo'}</span><input class="inp num" name="initialBalance" inputmode="decimal" value="${esc(moneyInput(Math.abs(a.initialBalance || 0)))}" placeholder="0,00"></label>
+      <div class="grid2 cardOnly" ${isCard ? '' : 'hidden'}><label class="f"><span>Dia do fechamento</span><input class="inp" name="closingDay" type="number" min="1" max="31" inputmode="numeric" value="${a.closingDay || 1}"></label>
+      <label class="f"><span>Dia do vencimento</span><input class="inp" name="dueDay" type="number" min="1" max="31" inputmode="numeric" value="${a.dueDay || 10}"></label></div>
+      <div class="muted" style="font-size:13px;margin:-4px 0 12px">Cartão de débito: use a própria conta corrente e escolha “Cartão de débito” como forma de pagamento.</div>
+      <div class="btns">${isNew ? '<button type="button" class="btn" data-act="close">Cancelar</button>' : `<button type="button" class="btn danger" data-act="accDel" data-id="${esc(a.id)}">${a.archived ? 'Reativar' : 'Arquivar'}</button>`}<button class="btn primary">Salvar</button></div></form>`);
+    const form = sheetEl.querySelector('#accForm');
+    form.type.addEventListener('change', () => {
+      const card = form.type.value === 'credito';
+      form.querySelector('.cardOnly').hidden = !card;
+      sheetEl.querySelector('#ibl').textContent = card ? 'Fatura em aberto hoje (opcional)' : 'Saldo antes de começar a usar o Fluxo';
+    });
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const name = form.name.value.trim();
+      if (!name) return toast('Dê um nome à conta.');
+      const type = form.type.value;
+      const ib = parseMoney(form.initialBalance.value) || 0;
+      const data = { name, type, institution: form.institution.value.trim(), initialBalance: type === 'credito' ? -ib : ib, closingDay: Math.min(31, Math.max(1, +form.closingDay.value || 1)), dueDay: Math.min(31, Math.max(1, +form.dueDay.value || 10)) };
+      if (isNew) S.accounts.push({ id: uid(), ...data });
+      else Object.assign(S.accounts.find((x) => x.id === a.id), data);
+      save(); closeSheet(); rerender(); toast('Conta salva.');
+    });
+  }
+  function categoryForm(c) {
+    const isNew = !c;
+    c = c || { id: '', name: '', kind: 'out', color: '#495057', kw: [] };
+    const palette = ['#f76707', '#e8590c', '#a61e4d', '#5f3dc4', '#3b5bdb', '#1971c2', '#0b7285', '#0a8f5a', '#2f9e44', '#74b816', '#c2255c', '#ae3ec9', '#d6336c', '#495057', '#868e96'];
+    const locked = ['in-outras', 'out-outros'].includes(c.id);
+    openSheet(`<h3>${isNew ? 'Nova categoria' : 'Editar categoria'} <button class="iconbtn" data-act="close" aria-label="Fechar">${I.x}</button></h3><form id="catForm">
+      <label class="f"><span>Nome</span><input class="inp" name="name" required value="${esc(c.name)}"></label>
+      <label class="f"><span>Tipo</span><select class="inp" name="kind" ${isNew ? '' : 'disabled'}><option value="out" ${c.kind === 'out' ? 'selected' : ''}>Despesa</option><option value="in" ${c.kind === 'in' ? 'selected' : ''}>Receita</option></select></label>
+      <label class="f"><span>Palavras que indicam esta categoria</span><textarea class="inp" name="kw" rows="3" placeholder="separe por vírgula: padaria, lanche, café">${esc((c.kw || []).join(', '))}</textarea></label>
+      <div class="f"><span class="muted" style="font-size:13px">Cor</span><div class="colors" style="margin-top:6px">${palette.map((p) => `<button type="button" class="${p === c.color ? 'on' : ''}" style="background:${p}" data-color="${p}" aria-label="Cor ${p}"></button>`).join('')}</div></div>
+      <div class="btns" style="margin-top:14px">${isNew || locked ? '<button type="button" class="btn" data-act="close">Cancelar</button>' : `<button type="button" class="btn danger" data-act="catDel" data-id="${esc(c.id)}">Excluir</button>`}<button class="btn primary">Salvar</button></div></form>`);
+    const form = sheetEl.querySelector('#catForm');
+    let color = c.color;
+    form.querySelector('.colors').addEventListener('click', (e) => { const b = e.target.closest('[data-color]'); if (!b) return; color = b.dataset.color; form.querySelectorAll('.colors button').forEach((x) => x.classList.toggle('on', x === b)); });
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const data = { name: form.name.value.trim(), color, kw: form.kw.value.split(',').map((s) => P.norm(s)).filter(Boolean) };
+      if (!data.name) return;
+      if (isNew) S.categories.push({ id: uid(), kind: form.kind.value, ...data });
+      else Object.assign(S.categories.find((x) => x.id === c.id), data);
+      save(); closeSheet(); rerender(); toast('Categoria salva.');
+    });
+  }
+  function recurringForm(r) {
+    const isNew = !r;
+    r = r || { id: '', kind: 'out', amount: null, desc: '', party: '', categoryId: 'out-contas', accountId: S.settings.defaultAccountId, method: 'boleto', day: today().getDate(), start: todayStr().slice(0, 7), end: '', active: true };
+    const catOpts = (kind) => S.categories.filter((c) => c.kind === kind).map((c) => `<option value="${esc(c.id)}" ${c.id === r.categoryId ? 'selected' : ''}>${esc(c.name)}</option>`).join('');
+    openSheet(`<h3>${isNew ? 'Nova recorrência' : 'Recorrência'} <button class="iconbtn" data-act="close" aria-label="Fechar">${I.x}</button></h3><form id="recForm">
+      <label class="f"><span>Tipo</span><select class="inp" name="kind"><option value="out" ${r.kind === 'out' ? 'selected' : ''}>Despesa (conta a pagar)</option><option value="in" ${r.kind === 'in' ? 'selected' : ''}>Receita (a receber)</option></select></label>
+      <label class="f"><span>Descrição</span><input class="inp" name="desc" required value="${esc(r.desc)}" placeholder="Ex.: Aluguel, Internet, Salário"></label>
+      <div class="grid2"><label class="f"><span>Valor (aprox.)</span><input class="inp num" name="amount" inputmode="decimal" required value="${esc(moneyInput(r.amount))}" placeholder="0,00"></label>
+      <label class="f"><span>Dia do mês</span><input class="inp" name="day" type="number" min="1" max="31" inputmode="numeric" value="${r.day}"></label></div>
+      <label class="f"><span>Categoria</span><select class="inp" name="categoryId">${catOpts(r.kind)}</select></label>
+      <div class="grid2"><label class="f"><span>Conta</span><select class="inp" name="accountId">${activeAccounts().map((a) => `<option value="${esc(a.id)}" ${a.id === r.accountId ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label>
+      <label class="f"><span>Forma</span><select class="inp" name="method">${Object.entries(C.METHOD_LABEL).map(([k, l]) => `<option value="${k}" ${k === r.method ? 'selected' : ''}>${l}</option>`).join('')}</select></label></div>
+      <div class="grid2"><label class="f"><span>Começa em</span><input class="inp" name="start" type="month" value="${esc(r.start || '')}"></label>
+      <label class="f"><span>Termina em (opcional)</span><input class="inp" name="end" type="month" value="${esc(r.end || '')}"></label></div>
+      <div class="muted" style="font-size:13px;margin:-4px 0 12px">Para parcelamentos (financiamento, carnê), informe o mês da última parcela.</div>
+      <div class="btns">${isNew ? '<button type="button" class="btn" data-act="close">Cancelar</button>' : `<button type="button" class="btn danger" data-act="recDel" data-id="${esc(r.id)}">Excluir</button><button type="button" class="btn" data-act="recPause" data-id="${esc(r.id)}">${r.active === false ? 'Retomar' : 'Pausar'}</button>`}<button class="btn primary">Salvar</button></div></form>`);
+    const form = sheetEl.querySelector('#recForm');
+    form.kind.addEventListener('change', () => { form.categoryId.innerHTML = catOpts(form.kind.value); });
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const amount = parseMoney(form.amount.value);
+      if (!amount) return toast('Informe o valor.');
+      const data = { kind: form.kind.value, desc: form.desc.value.trim(), amount, day: Math.min(31, Math.max(1, +form.day.value || 1)), categoryId: form.categoryId.value, accountId: form.accountId.value, method: form.method.value, start: form.start.value || todayStr().slice(0, 7), end: form.end.value || null };
+      if (isNew) S.recurring.push({ id: uid(), party: '', active: true, ...data });
+      else Object.assign(S.recurring.find((x) => x.id === r.id), data);
+      save(); closeSheet(); rerender(); toast('Recorrência salva.');
+    });
+  }
+  function registerRecurring(id, month) {
+    const r = S.recurring.find((x) => x.id === id);
+    if (!r) return;
+    const [y, m] = month.split('-').map(Number);
+    const date = `${month}-${String(Math.min(r.day, P.daysInMonth(y, m - 1))).padStart(2, '0')}`;
+    openForm({ kind: r.kind, amount: r.amount, date: date > todayStr() ? todayStr() : date, desc: r.desc, party: r.party || '', categoryId: r.categoryId, method: r.method || '', accountId: r.accountId, toAccountId: '', installments: 1, text: '', _suggested: r.categoryId, recurringId: r.id, refMonth: month }, { mode: 'new' });
+  }
+  function payCard(cardId, amount) {
+    const from = activeAccounts().find((a) => a.id === S.settings.defaultAccountId) || activeAccounts().find((a) => a.type !== 'credito');
+    const card = C.accById(S, cardId);
+    openForm({ kind: 'transfer', amount: +amount || null, date: todayStr(), desc: 'Pagamento da fatura ' + (card ? card.name : ''), party: '', categoryId: null, method: 'transferencia', accountId: from && from.id, toAccountId: cardId, installments: 1, text: '', _suggested: null }, { mode: 'new' });
+  }
+
+  /* =========================================================
+   * Exportação, backup e restauração
+   * ======================================================= */
+  async function saveFile(name, type, data) {
+    const file = new File([data], name, { type });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      try { await navigator.share({ files: [file], title: name }); return true; } catch (e) { if (e.name === 'AbortError') return false; }
+    }
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(file); a.download = name;
+    document.body.appendChild(a); a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1500);
+    return true;
+  }
+  async function backup() {
+    const data = JSON.stringify({ app: 'fluxo', version: VERSION, exportedAt: new Date().toISOString(), data: { ...S, chat: [] } });
+    const ok = await saveFile(`fluxo-backup-${todayStr()}.json`, 'application/json', data);
+    if (ok) { S.settings.lastBackup = todayStr(); save(); rerender(); toast('Backup gerado. Guarde em Arquivos › iCloud Drive.'); }
+  }
+  async function restore(file) {
+    try {
+      const j = JSON.parse(await file.text());
+      const data = j && j.app === 'fluxo' ? j.data : null;
+      if (!data || !Array.isArray(data.txs)) throw new Error('arquivo não é um backup do Fluxo');
+      if (!(await ask(`Restaurar ${data.txs.length} lançamentos de ${j.exportedAt ? fmtDate(j.exportedAt.slice(0, 10)) : 'um backup'}? Os dados atuais serão substituídos.`, { ok: 'Restaurar', danger: true }))) return;
+      const keepLock = { lock: S.settings.lock, credId: S.settings.credId, pinHash: S.settings.pinHash };
+      S = migrate(data);
+      Object.assign(S.settings, keepLock);
+      await flush(); go('inicio'); toast('Dados restaurados.');
+    } catch (e) { toast('Não foi possível restaurar: ' + e.message); }
+  }
+
+  /* =========================================================
+   * Bloqueio: Face ID (WebAuthn) com código de reserva
+   * ======================================================= */
+  const rand = (n) => crypto.getRandomValues(new Uint8Array(n));
+  const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
+  const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+  async function sha(s) { const h = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('fluxo:' + s)); return [...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, '0')).join(''); }
+  async function registerFaceId() {
+    if (!window.PublicKeyCredential || !navigator.credentials) return false;
+    try {
+      const cred = await navigator.credentials.create({ publicKey: {
+        challenge: rand(32), rp: { name: 'Fluxo' }, user: { id: rand(16), name: 'fluxo-' + todayStr(), displayName: S.settings.name || 'Fluxo' },
+        pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
+        authenticatorSelection: { authenticatorAttachment: 'platform', userVerification: 'required', residentKey: 'discouraged' }, timeout: 60000,
+      } });
+      S.settings.credId = b64(cred.rawId); save(); return true;
+    } catch (e) { return false; }
+  }
+  async function verifyFaceId() {
+    if (!S.settings.credId) return false;
+    try {
+      await navigator.credentials.get({ publicKey: { challenge: rand(32), allowCredentials: [{ type: 'public-key', id: unb64(S.settings.credId) }], userVerification: 'required', timeout: 60000 } });
+      return true;
+    } catch (e) { return false; }
+  }
+  function setupLock() {
+    openSheet(`<h3>Ativar bloqueio <button class="iconbtn" data-act="close" aria-label="Fechar">${I.x}</button></h3><form id="pinForm">
+      <p class="muted" style="margin-top:0">Primeiro, crie um código de 4 a 6 números. Ele serve de reserva se o Face ID falhar.</p>
+      <label class="f"><span>Código</span><input class="inp pin" name="p1" type="password" inputmode="numeric" pattern="[0-9]{4,6}" maxlength="6" required autocomplete="new-password"></label>
+      <label class="f"><span>Repita o código</span><input class="inp pin" name="p2" type="password" inputmode="numeric" pattern="[0-9]{4,6}" maxlength="6" required autocomplete="new-password"></label>
+      <button class="btn primary block">Continuar</button></form>`);
+    const form = sheetEl.querySelector('#pinForm');
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (!/^\d{4,6}$/.test(form.p1.value)) return toast('Use de 4 a 6 números.');
+      if (form.p1.value !== form.p2.value) return toast('Os códigos não conferem.');
+      S.settings.pinHash = await sha(form.p1.value);
+      const face = await registerFaceId();
+      S.settings.lock = true; save(); closeSheet(); rerender();
+      toast(face ? 'Bloqueio ativado com Face ID.' : 'Bloqueio ativado com código (Face ID indisponível neste modo).');
+    });
+  }
+  let locked = false, hiddenAt = 0;
+  function showLock() {
+    if (locked || !S.settings.lock) return;
+    locked = true;
+    const el = document.createElement('div'); el.id = 'lock';
+    el.innerHTML = `<img class="logo" src="icon-192.png" alt=""><h2>Fluxo bloqueado</h2>
+      ${S.settings.credId ? `<button class="btn primary" data-l="face">${I.lock} Desbloquear com Face ID</button>` : ''}
+      <form id="lockPin" style="display:flex;flex-direction:column;gap:10px;align-items:center"><input class="inp pin" name="pin" type="password" inputmode="numeric" maxlength="6" placeholder="código" aria-label="Código" autocomplete="off"><button class="btn">Entrar com código</button></form>`;
+    document.body.appendChild(el);
+    const unlock = () => { el.remove(); locked = false; };
+    const fb = el.querySelector('[data-l="face"]');
+    if (fb) fb.onclick = async () => { if (await verifyFaceId()) unlock(); else toast('Face ID não confirmado. Use o código.'); };
+    el.querySelector('#lockPin').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (S.settings.pinHash && (await sha(e.target.pin.value)) === S.settings.pinHash) unlock();
+      else { e.target.pin.value = ''; toast('Código incorreto.'); }
+    });
+  }
+
+  /* =========================================================
+   * Eventos
+   * ======================================================= */
+  document.addEventListener('click', async (e) => {
+    const g = e.target.closest('[data-go]');
+    if (g) { closeSheet(true); go(g.dataset.go); return; }
+    const el = e.target.closest('[data-act]');
+    if (!el) return;
+    const act = el.dataset.act, id = el.dataset.id, k = el.dataset.k;
+    switch (act) {
+      case 'quick': openQuick(); break;
+      case 'voice': openQuick('', true); break;
+      case 'close': closeSheet(); break;
+      case 'qSend': submitPhrase(sheetEl.querySelector('#qIn').value); break;
+      case 'qVoice': startQuickVoice(); break;
+      case 'qEx': sheetEl.querySelector('#qIn').value = el.dataset.v; submitPhrase(el.dataset.v); break;
+      case 'new': openForm(blankDraft(k), { mode: 'new' }); break;
+      case 'edit': editTx(id); break;
+      case 'fKind': readForm(); ui.draft.kind = k; if (k !== 'transfer') { const c = S.categories.find((x) => x.kind === k && x.id === ui.draft.categoryId) || P.suggestCategory([ui.draft.desc, ui.draft.party].join(' '), k, S.categories, S.learn); ui.draft.categoryId = c.id; } else if (!ui.draft.toAccountId) { const o = activeAccounts().find((a) => a.id !== ui.draft.accountId); ui.draft.toAccountId = o ? o.id : ''; } formCtx.issues = formCtx.issues.filter((i) => i !== 'tipo'); refreshForm(); break;
+      case 'fRepeat': readForm(); ui.draft.repeat = !ui.draft.repeat; refreshForm(); break;
+      case 'fSave': saveForm(); break;
+      case 'fDelete': deleteTx(); break;
+      case 'period': if (k === 'custom') openPeriod(); else { ui.period = k; rerender(); } break;
+      case 'filter': ui.filter = k; ui.limit = 120; rerender(); break;
+      case 'more': ui.limit += 200; rerender(); break;
+      case 'report': ui.rep = { unit: el.dataset.u, offset: +el.dataset.o }; go('relatorios'); break;
+      case 'repUnit': ui.rep = { unit: k, offset: 0 }; rerender(); break;
+      case 'repNav': ui.rep.offset = Math.min(0, ui.rep.offset + +k); rerender(); break;
+      case 'pdf': window.print(); break;
+      case 'csvPeriod': { const rr = repRange(); saveFile(`fluxo-${rr.from}-a-${rr.to}.csv`, 'text/csv', C.toCSV(S, C.realized(S, rr.from, rr.to, null))); break; }
+      case 'csvAll': saveFile(`fluxo-lancamentos-${todayStr()}.csv`, 'text/csv', C.toCSV(S, S.txs)); break;
+      case 'ics': saveFile('fluxo-lembretes.ics', 'text/calendar', C.toICS(S)); toast('Abra o arquivo e toque em “Adicionar tudo” no Calendário.'); break;
+      case 'askq': chatSend(el.dataset.q); break;
+      case 'chatSend': { const ta = document.getElementById('chatIn'); const v = ta.value; ta.value = ''; chatSend(v); break; }
+      case 'chatVoice': { const ta = document.getElementById('chatIn'); const ok = listen(el, (t) => { ta.value = t; }, (t) => { ta.value = ''; chatSend(t); }); if (!ok) keyboardDictationHint(ta); break; }
+      case 'regRec': registerRecurring(id, el.dataset.m); break;
+      case 'payCard': payCard(id, el.dataset.v); break;
+      case 'accounts': go('mais'); break;
+      case 'accNew': accountForm(null); break;
+      case 'accEdit': accountForm(S.accounts.find((a) => a.id === id)); break;
+      case 'accDel': {
+        const a = S.accounts.find((x) => x.id === id);
+        if (a.archived) { a.archived = false; save(); closeSheet(); rerender(); break; }
+        const used = S.txs.some((t) => t.accountId === id || t.toAccountId === id);
+        if (!used) { if (await ask(`Excluir a conta ${a.name}?`, { ok: 'Excluir', danger: true })) { S.accounts = S.accounts.filter((x) => x.id !== id); if (S.settings.defaultAccountId === id) S.settings.defaultAccountId = (activeAccounts().find((x) => x.type !== 'credito') || {}).id; save(); closeSheet(); rerender(); } break; }
+        if (await ask(`${a.name} tem lançamentos. Arquivar? Ela some das listas e do saldo, mas o histórico continua nos relatórios.`, { ok: 'Arquivar' })) { a.archived = true; if (S.settings.defaultAccountId === id) S.settings.defaultAccountId = (activeAccounts().find((x) => x.type !== 'credito') || {}).id; save(); closeSheet(); rerender(); }
+        break;
+      }
+      case 'catNew': categoryForm(null); break;
+      case 'catEdit': categoryForm(S.categories.find((c) => c.id === id)); break;
+      case 'catDel': {
+        const c = S.categories.find((x) => x.id === id);
+        const fb = c.kind === 'in' ? 'in-outras' : 'out-outros';
+        const n = S.txs.filter((t) => t.categoryId === id).length;
+        if (!(await ask(`Excluir “${c.name}”?${n ? ` ${n} lançamentos vão para “${C.catName(S, fb)}”.` : ''}`, { ok: 'Excluir', danger: true }))) break;
+        S.txs.forEach((t) => { if (t.categoryId === id) t.categoryId = fb; });
+        S.recurring.forEach((r) => { if (r.categoryId === id) r.categoryId = fb; });
+        S.categories = S.categories.filter((x) => x.id !== id);
+        save(); closeSheet(); rerender(); break;
+      }
+      case 'forget': if (await ask('Esquecer o que o Fluxo aprendeu com suas correções de categoria?', { ok: 'Esquecer', danger: true })) { S.learn = {}; save(); rerender(); } break;
+      case 'recNew': recurringForm(null); break;
+      case 'recEdit': recurringForm(S.recurring.find((r) => r.id === id)); break;
+      case 'recPause': { const r = S.recurring.find((x) => x.id === id); r.active = r.active === false; save(); closeSheet(); rerender(); break; }
+      case 'recDel': if (await ask('Excluir esta recorrência? Os lançamentos já registrados continuam.', { ok: 'Excluir', danger: true })) { S.recurring = S.recurring.filter((r) => r.id !== id); save(); closeSheet(); rerender(); } break;
+      case 'toggle':
+        if (k === 'lock') {
+          if (S.settings.lock) { if (await ask('Desativar o bloqueio?', { ok: 'Desativar' })) { S.settings.lock = false; S.settings.credId = null; S.settings.pinHash = null; save(); rerender(); } }
+          else setupLock();
+        } else { S.settings[k] = !S.settings[k]; save(); rerender(); }
+        break;
+      case 'backup': backup(); break;
+      case 'restore': document.getElementById('restoreFile').click(); break;
+      case 'wipe':
+        if (await ask('Apagar todos os lançamentos, contas e ajustes deste iPhone? Isso não pode ser desfeito. Faça um backup antes.', { ok: 'Apagar tudo', danger: true })) {
+          if (await ask('Tem certeza? Esta é a última confirmação.', { ok: 'Apagar', danger: true })) { S = newState(); await flush(); go('inicio'); toast('Dados apagados.'); }
+        }
+        break;
+    }
+  });
+  document.addEventListener('input', (e) => {
+    const t = e.target;
+    if (t.dataset.ui === 'search') { ui.search = t.value; const pos = t.selectionStart; render(); const s = app.querySelector('[data-ui="search"]'); s.focus(); s.setSelectionRange(pos, pos); }
+    if (t.dataset.set === 'name') { S.settings.name = t.value.trim(); save(); }
+    if (t.id === 'chatIn') { t.style.height = 'auto'; t.style.height = Math.min(140, t.scrollHeight) + 'px'; }
+  });
+  document.addEventListener('change', (e) => {
+    const t = e.target;
+    if (t.dataset.set === 'defaultAccountId') { S.settings.defaultAccountId = t.value; save(); }
+    if (t.id === 'restoreFile' && t.files[0]) { restore(t.files[0]); t.value = ''; }
+    // campos que mudam o formulário (conta de cartão mostra parcelas, etc.)
+    if (sheetEl && sheetEl.contains(t) && ['accountId', 'method', 'date', 'installments', 'toAccountId'].includes(t.dataset.k) && ui.draft) refreshForm();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.target.id === 'chatIn' && e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); const v = e.target.value; e.target.value = ''; chatSend(v); }
+    if (e.key === 'Escape' && sheetEl) closeSheet();
+  });
+  function openPeriod() {
+    const c = ui.custom || { from: P.ymd(P.addDays(today(), -29)), to: todayStr() };
+    openSheet(`<h3>Período personalizado <button class="iconbtn" data-act="close" aria-label="Fechar">${I.x}</button></h3><form id="perForm"><div class="grid2"><label class="f"><span>De</span><input class="inp" type="date" name="from" value="${c.from}" required></label><label class="f"><span>Até</span><input class="inp" type="date" name="to" value="${c.to}" required></label></div><button class="btn primary block">Aplicar</button></form>`);
+    sheetEl.querySelector('#perForm').addEventListener('submit', (e) => {
+      e.preventDefault();
+      let from = e.target.from.value, to = e.target.to.value;
+      if (from > to) [from, to] = [to, from];
+      ui.custom = { from, to }; ui.period = 'custom'; closeSheet(); rerender();
+    });
+  }
+  window.addEventListener('hashchange', () => { const v = location.hash.slice(1); if (VIEWS_OK.includes(v) && v !== ui.view) go(v); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { hiddenAt = Date.now(); flush(); }
+    else if (S && S.settings.lock && hiddenAt && Date.now() - hiddenAt > 60000) showLock();
+    else if (S && hiddenAt && Date.now() - hiddenAt > 3600000) rerender(); // atualiza datas ao voltar
+  });
+  window.addEventListener('pagehide', flush);
+  let resizeT;
+  window.addEventListener('resize', () => { clearTimeout(resizeT); resizeT = setTimeout(() => { if (!sheetEl && ['inicio', 'relatorios'].includes(ui.view)) rerender(); }, 200); });
+
+  /* =========================================================
+   * Início
+   * ======================================================= */
+  async function start() {
+    S = migrate(await DB.get('state'));
+    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+    const v = location.hash.slice(1);
+    ui.view = VIEWS_OK.includes(v) ? v : 'inicio';
+    render();
+    if (S.settings.lock) showLock();
+    const fromIcon = new URLSearchParams(location.search).get('origem') === 'icone';
+    if (fromIcon) history.replaceState(null, '', location.pathname + '#' + ui.view);
+    if (fromIcon && S.settings.quickStart && !S.settings.lock && ui.view !== 'assistente') openQuick();
+    if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
+      const hadController = !!navigator.serviceWorker.controller;
+      navigator.serviceWorker.register('sw.js').catch(() => {});
+      let refreshing = !hadController; // na primeira instalação não há o que recarregar
+      navigator.serviceWorker.addEventListener('controllerchange', () => { if (refreshing) return; refreshing = true; toast('Nova versão instalada.', { label: 'Recarregar', fn: () => location.reload() }); });
+    }
+  }
+  // exposto para testes automáticos
+  window.__fluxo = { get state() { return S; }, submitPhrase, chatSend, go, flush };
+  start();
+})();
