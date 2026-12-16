@@ -11,7 +11,8 @@
   const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
   const today = () => { const d = new Date(); d.setHours(12, 0, 0, 0); return d; };
   const todayStr = () => P.ymd(today());
-  const VERSION = '1.0.0';
+  const VERSION = '1.0.1';
+  const IOS_APP = window.navigator.standalone === true;
 
   /* =========================================================
    * Ícones
@@ -550,13 +551,17 @@
   let stopVoice = null;
   function listen(btn, onText, onDone) {
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!SR) return false;
+    // No iPhone, com o app aberto pela Tela de Início, o reconhecimento de fala do navegador
+    // grava mas não devolve o texto. Nesse caso usamos o ditado do teclado, que funciona sempre.
+    if (!SR || IOS_APP) return false;
     if (stopVoice) { stopVoice(); return true; }
     let rec;
     try { rec = new SR(); } catch (e) { return false; }
     rec.lang = 'pt-BR'; rec.interimResults = true; rec.continuous = false; rec.maxAlternatives = 1;
-    let finalText = '', ended = false;
-    rec.onresult = (e) => { let txt = ''; for (const r of e.results) txt += r[0].transcript; finalText = txt; onText(txt); };
+    let finalText = '', ended = false, heard = false;
+    rec.onresult = (e) => { heard = true; let txt = ''; for (const r of e.results) txt += r[0].transcript; finalText = txt; onText(txt); };
+    // se em 7 segundos nada for transcrito, desiste e orienta o ditado do teclado
+    setTimeout(() => { if (!heard && !ended) { try { rec.abort(); } catch (e) { /* já parou */ } toast('Não recebi o texto da fala. Toque na caixa e use o microfone do teclado.'); } }, 7000);
     rec.onerror = (e) => {
       if (e.error === 'not-allowed' || e.error === 'service-not-allowed') toast('Permita Microfone e Reconhecimento de Fala para o Safari em Ajustes. Enquanto isso, use o microfone do teclado.');
       else if (e.error !== 'aborted' && e.error !== 'no-speech') toast('Não consegui ouvir agora. Use o microfone do teclado.');
@@ -569,7 +574,10 @@
   }
   function keyboardDictationHint(input) {
     input.focus();
-    toast('Toque no microfone do teclado e fale a frase.');
+    const hint = sheetEl && sheetEl.querySelector('#qHint');
+    const msg = 'Toque no microfone do teclado (canto inferior direito), fale a frase e depois toque em ➜.';
+    if (hint && sheetEl.contains(input)) { hint.textContent = msg; hint.style.color = 'var(--ink)'; hint.style.fontWeight = '600'; }
+    else toast(msg);
   }
   function startQuickVoice() {
     const ta = sheetEl && sheetEl.querySelector('#qIn');

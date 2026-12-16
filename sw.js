@@ -1,5 +1,5 @@
 /* Fluxo — service worker: guarda o app no aparelho para abrir sem internet. */
-const CACHE = 'fluxo-v1.0.0';
+const CACHE = 'fluxo-v1.0.1';
 const FILES = ['./', './index.html', './styles.css', './parser.js', './core.js', './app.js', './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
 
 self.addEventListener('install', (e) => {
