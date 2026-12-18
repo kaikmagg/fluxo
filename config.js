@@ -16,4 +16,11 @@
  *   appId: "1:1234567890:web:abc123"
  * };
  */
-window.FLUXO_FIREBASE = null;
+window.FLUXO_FIREBASE = {
+  apiKey: "AIzaSyD13DU0dWiVOdydz_YpQDJ9PNPImdD-pJk",
+  authDomain: "fluxo---casa.firebaseapp.com",
+  projectId: "fluxo---casa",
+  storageBucket: "fluxo---casa.firebasestorage.app",
+  messagingSenderId: "586532991081",
+  appId: "1:586532991081:web:22bf27c4cfdc8bde65f2f8"
+};
