@@ -227,3 +227,22 @@ a { color: var(--brand-text); }
 #welcome li small { font-size: 14px; line-height: 20px; color: var(--muted); }
 #welcome .acts { margin-top: auto; padding: 24px 24px calc(var(--safe-b) + 24px); display: flex; flex-direction: column; gap: 10px; }
 h1, h2, h3, .big, .v, .amt { font-feature-settings: "tnum" 1; }
+
+/* v1.5 · Início simplificado */
+.month .free { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; margin: 2px 0 14px; }
+.month .free b { font-size: 32px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.1; }
+.month .free .muted { font-size: 14px; }
+.grp { margin-bottom: 12px; }
+.grp .l { display: flex; justify-content: space-between; gap: 8px; font-size: 14px; margin-bottom: 5px; }
+.grp .l > span:first-child { font-weight: 600; }
+.grp .track { height: 8px; border-radius: 4px; background: var(--card2); overflow: hidden; }
+.grp .fill { height: 100%; border-radius: 4px; }
+.grp .gw { font-size: 12.5px; font-weight: 600; color: var(--warn); margin-top: 5px; }
+.grp .gw.out { color: var(--out); }
+.link { display: flex; width: 100%; align-items: center; justify-content: space-between; padding: 12px 0 2px; margin-top: 4px; border-top: 1px solid var(--line); font-size: 15px; font-weight: 600; color: var(--ink); text-align: left; }
+.link svg { width: 18px; height: 18px; color: var(--muted); }
+.golink { display: flex; width: 100%; align-items: center; gap: 12px; text-align: left; color: var(--ink); }
+.golink .main { flex: 1; min-width: 0; }
+.golink .t { font-weight: 600; }
+.golink .s { font-size: 13px; color: var(--muted); }
+.golink svg { width: 18px; height: 18px; color: var(--muted); }

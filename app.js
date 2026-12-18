@@ -11,7 +11,7 @@
   const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
   const today = () => { const d = new Date(); d.setHours(12, 0, 0, 0); return d; };
   const todayStr = () => P.ymd(today());
-  const VERSION = '1.4.0';
+  const VERSION = '1.5.0';
   const IOS_APP = window.navigator.standalone === true;
 
   /* =========================================================
@@ -279,20 +279,10 @@
    * ======================================================= */
   function viewInicio() {
     const t = today(), ts = todayStr();
-    const r = C.periodRange(ui.period, t, ui.custom);
-    const txs = C.realized(S, r.from, r.to, t);
-    const tot = C.totals(txs);
-    // compara com o mesmo número de dias do período anterior
-    const prev = C.previousRange(r);
-    const elapsed = Math.round((P.parseYmd(r.to < ts ? r.to : ts) - P.parseYmd(r.from)) / 864e5);
-    const prevTo = P.ymd(P.addDays(P.parseYmd(prev.from), Math.max(0, elapsed)));
-    const ptot = C.totals(C.realized(S, prev.from, prevTo < prev.to ? prevTo : prev.to, t));
-    const cmp = (a, b) => { if (!b) return a ? 'sem base anterior' : '—'; const p = Math.round(((a - b) / b) * 100); return `${p >= 0 ? '+' : '−'}${Math.abs(p)}% vs anterior`; };
     const cash = C.cashBalance(S, ts);
     const cards = activeAccounts().filter((a) => a.type === 'credito');
     const debt = cards.reduce((s, c) => s + C.cardFaturas(S, c, t).debt, 0);
     const name = S.settings.name ? `Olá, ${S.settings.name}` : 'Fluxo';
-    const periods = [['hoje', 'Hoje'], ['semana', 'Semana'], ['mes', 'Mês'], ['mesAnterior', 'Mês anterior'], ['custom', 'Período…']];
 
     let h = header(name, new Intl.DateTimeFormat('pt-BR', { weekday: 'long', day: 'numeric', month: 'long' }).format(t));
     const syncTag = S.settings.hid ? `<span class="sync ${cloudStatus === 'sincronizado' || cloudStatus === 'enviando' ? '' : 'off'}"><i></i>${esc(STATUS_LABEL[cloudStatus] || cloudStatus)}</span>` : '';
@@ -309,57 +299,46 @@
         <div class="btns"><button class="btn" data-act="accounts">Ajustar saldos iniciais</button><button class="btn primary" data-act="quick">Primeiro lançamento</button></div></section>`;
     }
     const lastB = S.settings.lastBackup;
-    if (S.txs.length >= 15 && (!lastB || (t - P.parseYmd(lastB)) / 864e5 > 30)) {
+    if (!S.settings.hid && S.txs.length >= 15 && (!lastB || (t - P.parseYmd(lastB)) / 864e5 > 30)) {
       h += `<div class="notice">Seus dados ficam só neste iPhone. ${lastB ? 'Último backup em ' + esc(fmtDate(lastB)) + '.' : 'Você ainda não fez backup.'} <button class="mini" data-act="backup">Fazer backup</button></div>`;
     }
 
-    h += `<div class="chips noprint" role="tablist">${periods.map(([k, l]) => `<button class="chip ${ui.period === k ? 'on' : ''}" data-act="period" data-k="${k}">${k === 'custom' && ui.period === 'custom' ? esc(r.label) : l}</button>`).join('')}</div>`;
-    h += `<div class="stats">
-      <div class="stat"><div class="k">Entradas</div><div class="v num in">${esc(fmt(tot.in))}</div><div class="d">${esc(cmp(tot.in, ptot.in))}</div></div>
-      <div class="stat"><div class="k">Saídas</div><div class="v num out">${esc(fmt(tot.out))}</div><div class="d">${esc(cmp(tot.out, ptot.out))}</div></div>
-      <div class="stat"><div class="k">Resultado</div><div class="v num ${tot.net < 0 ? 'out' : ''}">${esc(C.fmtSigned(tot.net))}</div><div class="d">${tot.in ? Math.round((tot.out / tot.in) * 100) + '% da renda gasta' : '—'}</div></div>
-    </div>`;
-
-    const days = Math.round((P.parseYmd(r.to) - P.parseYmd(r.from)) / 864e5) + 1;
-    const cf = days < 14 ? P.ymd(P.addDays(t, -29)) : r.from;
-    const ct = days < 14 ? ts : r.to;
-    h += `<section class="card"><h2>Entradas e saídas <small>${days < 14 ? 'últimos 30 dias' : esc(r.label)}</small></h2>${barsChart(buckets(cf, ct))}</section>`;
-    const sf = days < 14 ? cf : r.from, st = (r.to < ts ? r.to : ts);
-    if (st >= sf) h += `<section class="card"><h2>Evolução do saldo <small>${days < 14 ? 'últimos 30 dias' : esc(r.label)}</small></h2>${lineChart(sampleSeries(C.balanceSeries(S, sf, st)))}</section>`;
-
-    const cats = C.byCategory(S, txs, 'out').slice(0, 5);
-    if (cats.length) {
-      const top = cats[0].value;
-      h += `<section class="card"><h2>Onde foi o dinheiro <small>${esc(r.label)}</small></h2><div class="bars">${cats.map((c) => `<div class="row"><div class="l"><span>${esc(c.name)}</span><b class="num">${esc(fmt(c.value))}</b></div><div class="track"><div class="fill" style="width:${((c.value / top) * 100).toFixed(1)}%;background:${esc(c.color)}"></div></div></div>`).join('')}</div></section>`;
-    }
-
+    // Seu mês: quanto ainda dá para gastar + 50/30/20
     {
-      const b = L.budget(S, t), gs = S.goals || [], ds = (S.debts || []).filter((d) => !L.debtStatus(S, d).done), f = L.forecast(S, t, 3), lastF = f.months[f.months.length - 1];
-      const gp = gs.length ? Math.round(gs.reduce((s, g) => s + L.goalStatus(S, g, t).pct, 0) / gs.length) : 0;
-      const owe = ds.filter((d) => d.direction !== 'me_devem').reduce((s, d) => s + L.debtStatus(S, d).remaining, 0);
-      const pr = (k, title, sub, val) => `<button class="item" data-act="fin" data-k="${k}"><span class="main"><div class="t">${title}</div><div class="s">${sub}</div></span><span class="amt num">${val}</span></button>`;
-      h += `<section class="card"><h2>Planejamento <small>${esc(C.MONTH_NAMES[t.getMonth()])}</small></h2><div class="list">
-        ${pr('orcamento', 'Orçamento 50/30/20', b.base ? b.groups.map((g) => `${g.name.split(' ')[0]} ${Math.round(g.pct)}%`).join(' · ') : 'Sem renda registrada no mês', b.base ? esc(fmt(Math.max(0, b.groups[0].limit + b.groups[1].limit - b.groups[0].used - b.groups[1].used))) + '<small>livre p/ gastar</small>' : '—')}
-        ${pr('metas', 'Metas', gs.length ? `${gs.length} meta${gs.length > 1 ? 's' : ''} · ${gp}% em média` : 'Nenhuma meta ainda', gs.length ? esc(fmt(gs.reduce((s, g) => s + L.goalStatus(S, g, t).saved, 0))) + '<small>guardado</small>' : 'Criar')}
-        ${pr('dividas', 'Dívidas', ds.length ? `${ds.length} em aberto` : 'Nenhuma dívida em aberto', ds.length ? esc(fmt(owe)) + '<small>a quitar</small>' : '—')}
-        ${pr('previsao', 'Previsão', `saldo no fim de ${esc(lastF.label)}`, `<span class="${lastF.end < 0 ? 'out' : ''}">${esc(fmt(lastF.end))}</span>`)}
-      </div></section>`;
+      const sp = C.spendable(S, t);
+      const free = sp.available - L.debtInstallments(S, ts, sp.end);
+      const perDay = Math.floor(free / sp.daysLeft);
+      const b = L.budget(S, t);
+      h += `<section class="card month"><h2>Seu mês <small>${esc(C.MONTH_NAMES[t.getMonth()])} · ${b.cfg.needs}/${b.cfg.wants}/${b.cfg.save}</small></h2>
+        <div class="muted" style="font-size:14px">Livre para gastar até ${esc(fmtDate(sp.end))}</div>
+        <div class="free"><b class="num ${free < 0 ? 'out' : ''}">${esc(fmt(free))}</b>${free > 0 ? `<span class="muted">≈ ${esc(fmt(perDay))}/dia</span>` : ''}</div>`;
+      if (b.base) {
+        h += b.groups.map((g) => {
+          const color = g.id === 'save' ? 'var(--in)' : g.state === 'estourou' ? 'var(--out)' : g.state === 'atencao' ? 'var(--warn)' : 'var(--accent)';
+          const pct = g.limit ? Math.min(100, (g.used / g.limit) * 100) : 0;
+          const warn = g.state === 'atencao' ? `<div class="gw">Perto do limite: restam ${esc(fmt(g.limit - g.used))}</div>` : g.state === 'estourou' ? `<div class="gw out">Passou ${esc(fmt(g.used - g.limit))} do limite</div>` : '';
+          return `<div class="grp"><div class="l"><span>${esc(g.id === 'save' ? 'Investir e quitar dívidas' : g.name)}</span><span class="num"><b>${esc(fmt(g.used))}</b> <span class="muted">de ${esc(fmt(g.limit))}</span></span></div><div class="track"><div class="fill" style="width:${pct.toFixed(1)}%;background:${color}"></div></div>${warn}</div>`;
+        }).join('');
+      } else {
+        h += `<div class="muted" style="font-size:13px;margin-top:10px">Lance uma entrada ou cadastre o salário em Recorrentes para ver o orçamento 50/30/20.</div>`;
+      }
+      h += `<button class="link" data-act="fin" data-k="orcamento"><span>Ver orçamento completo</span>${I.right}</button></section>`;
     }
-    const com = C.commitments(S, t, 30);
-    h += `<section class="card"><h2>Próximos compromissos <small>30 dias</small></h2>${com.length ? `<div class="list">${com.slice(0, 5).map(commitmentRow).join('')}</div>` : '<div class="muted" style="font-size:14px">Nada previsto. Cadastre contas fixas em Ajustes › Recorrentes.</div>'}</section>`;
 
-    // fechamentos automáticos
-    const y1 = P.ymd(P.addDays(t, -1));
-    const ws = P.addDays(C.startOfWeek(t), -7);
-    const pm = C.periodRange('mesAnterior', t);
-    const tile = (label, from, to, unit, off) => { const x = C.totals(C.realized(S, from, to, t)); return `<button class="tile" data-act="report" data-u="${unit}" data-o="${off}"><div class="k">${label}</div><div class="v num ${x.net < 0 ? 'out' : ''}">${esc(C.fmtSigned(x.net))}</div><div class="k">${esc(fmt(x.out))} gastos</div></button>`; };
-    h += `<section class="card"><h2>Fechamentos <small>toque para ver</small></h2><div class="tiles">
-      ${tile('Ontem', y1, y1, 'dia', -1)}${tile('Semana passada', P.ymd(ws), P.ymd(P.addDays(ws, 6)), 'semana', -1)}${tile(C.MONTH_NAMES[P.parseYmd(pm.from).getMonth()].replace(/^./, (c) => c.toUpperCase()), pm.from, pm.to, 'mes', -1)}
-    </div></section>`;
+    // Próximos vencimentos (contas, faturas e parcelas de dívidas)
+    {
+      const com = C.commitments(S, t, 30).map((x) => ({ ...x, html: commitmentRow(x) }));
+      for (const d of L.upcomingDebtInstallments(S, ts, P.ymd(P.addDays(t, 30)))) com.push({ date: d.date, html: debtDueRow(d) });
+      com.sort((a, b) => a.date.localeCompare(b.date));
+      h += `<section class="card"><h2>Próximos vencimentos <small>30 dias</small></h2>${com.length ? `<div class="list">${com.slice(0, 5).map((x) => x.html).join('')}</div>${com.length > 5 ? `<button class="link" data-act="filterGo" data-k="previstos"><span>Ver todos (${com.length})</span>${I.right}</button>` : ''}` : '<div class="muted" style="font-size:14px">Nada previsto. Cadastre contas fixas em Ajustes › Recorrentes.</div>'}</section>`;
+    }
 
-    const recent = S.txs.filter((x) => x.date <= ts).sort((a, b) => b.date.localeCompare(a.date) || (b.createdAt || 0) - (a.createdAt || 0)).slice(0, 5);
-    if (recent.length) h += `<section class="card"><h2>Últimos lançamentos <small><button class="mini" data-go="extrato">Ver todos</button></small></h2><div class="list">${recent.map(txRow).join('')}</div></section>`;
+    h += `<button class="card golink" data-act="fin" data-k="relatorios"><span class="main"><div class="t">Relatórios, metas, dívidas e previsão</div><div class="s">tudo em Finanças</div></span>${I.right}</button>`;
     return h;
+  }
+  function debtDueRow(d) {
+    return `<div class="item"><span class="dot" style="background:var(--tr)">${esc(initials(d.person || d.name))}</span>
+      <span class="main"><div class="t">Parcela ${esc(d.name)} <span class="tag">dívida</span></div><div class="s">${esc(C.fmtDateLong(d.date))} · <span class="out">−${esc(fmt(d.amount))}</span></div></span><button class="mini" data-act="debtPay" data-id="${esc(d.id)}">Pagar</button></div>`;
   }
 
   /* =========================================================
@@ -1580,6 +1559,7 @@
       case 'person': ui.person = k; rerender(); break;
       case 'finSec': ui.fin = k; rerender(); window.scrollTo(0, 0); break;
       case 'fin': ui.fin = k; go('relatorios'); break;
+      case 'filterGo': ui.filter = k; go('extrato'); break;
       case 'budgetCfg': budgetForm(); break;
       case 'budgetReset': S.budget = { ...L.DEFAULT_BUDGET, updatedAt: Date.now() }; save(); closeSheet(); rerender(); break;
       case 'goalNew': goalForm(null); break;

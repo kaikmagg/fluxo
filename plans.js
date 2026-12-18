@@ -239,6 +239,25 @@
     return s;
   }
 
+  // Lista as próximas parcelas de dívidas que você deve (para a tela inicial)
+  function upcomingDebtInstallments(st, from, to) {
+    const out = [];
+    for (const d of activeDebts(st)) {
+      if (!d.installment || d.direction === 'me_devem') continue;
+      const s = debtStatus(st, d);
+      let left = s.remaining;
+      const [fy, fm] = from.split('-').map(Number), [ty, tm] = to.split('-').map(Number);
+      for (let y = fy, m = fm; (y < ty || (y === ty && m <= tm)) && left > 0; m === 12 ? (y++, m = 1) : m++) {
+        const day = `${y}-${String(m).padStart(2, '0')}-${String(Math.min(d.installmentDay || 10, daysInMonth(y, m - 1))).padStart(2, '0')}`;
+        if (day < from || day > to) continue;
+        if (s.payments.some((p) => p.date.slice(0, 7) === day.slice(0, 7))) continue;
+        const v = Math.min(d.installment, left); left -= v;
+        out.push({ id: d.id, name: d.name || d.person || 'Dívida', person: d.person, date: day, amount: v });
+      }
+    }
+    return out;
+  }
+
   /* ---------- perguntas ao assistente ---------- */
   function answer(question, st, today = new Date()) {
     const n = norm(question).replace(/[?!.]/g, ' ').replace(/\s+/g, ' ').trim();
@@ -279,6 +298,6 @@
     return null;
   }
 
-  const api = { GROUPS, groupOf, DEFAULT_BUDGET, debtStatus, activeDebts, matchDebt, goalStatus, matchGoal, applyPlans, budget, forecast, variableAverage, debtInstallments, answer, ymLabel };
+  const api = { GROUPS, groupOf, DEFAULT_BUDGET, debtStatus, activeDebts, matchDebt, goalStatus, matchGoal, applyPlans, budget, forecast, variableAverage, debtInstallments, upcomingDebtInstallments, answer, ymLabel };
   if (isNode) module.exports = api; else root.FluxoPlans = api;
 })(typeof self !== 'undefined' ? self : this);
