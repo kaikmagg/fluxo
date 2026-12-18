@@ -1,6 +1,6 @@
 /* Fluxo — service worker: guarda o app no aparelho para abrir sem internet. */
-const CACHE = 'fluxo-v1.1.0';
-const FILES = ['./', './index.html', './styles.css', './parser.js', './core.js', './app.js', './sync.js', './firebase.js', './config.js', './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
+const CACHE = 'fluxo-v1.3.0';
+const FILES = ['./', './index.html', './styles.css', './parser.js', './core.js', './app.js', './sync.js', './firebase.js', './config.js', './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png', './mark.png', './mark-white.png', './geist.woff2', './geist-mono.woff2', './icon-maskable-512.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));
@@ -13,7 +13,7 @@ self.addEventListener('fetch', (e) => {
   if (e.request.method !== 'GET' || new URL(e.request.url).origin !== location.origin) return;
   // config.js: busca na rede primeiro, para valer logo depois de editado no GitHub
   if (new URL(e.request.url).pathname.endsWith('/config.js')) {
-    e.respondWith(fetch(e.request).then((res) => { const copy = res.clone(); caches.open(CACHE).then((c) => c.put(e.request, copy)); return res; }).catch(() => caches.match(e.request, { ignoreSearch: true })));
+    e.respondWith(fetch(e.request, { cache: 'no-store' }).then((res) => { const copy = res.clone(); caches.open(CACHE).then((c) => c.put(e.request, copy)); return res; }).catch(() => caches.match(e.request, { ignoreSearch: true })));
     return;
   }
   e.respondWith(

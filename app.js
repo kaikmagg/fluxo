@@ -11,7 +11,7 @@
   const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
   const today = () => { const d = new Date(); d.setHours(12, 0, 0, 0); return d; };
   const todayStr = () => P.ymd(today());
-  const VERSION = '1.1.0';
+  const VERSION = '1.3.0';
   const IOS_APP = window.navigator.standalone === true;
 
   /* =========================================================
@@ -31,6 +31,8 @@
     back: ic('<path d="M15 18l-6-6 6-6"/>'),
     search: ic('<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/>'),
     lock: ic('<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>'),
+    check: ic('<path d="M5 12l5 5 9-10"/>'),
+    chart: ic('<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>'),
   };
 
   /* =========================================================
@@ -261,7 +263,7 @@
     return `<div class="item"><span class="dot" style="background:${esc(color)}">${esc(initials(x.desc))}</span>
       <span class="main"><div class="t">${esc(x.desc)} ${tag}</div><div class="s">${esc(C.fmtDateLong(x.date))} · <span class="${x.kind === 'in' ? 'in' : 'out'}">${x.kind === 'in' ? '+' : '−'}${esc(fmt(x.amount))}</span></div></span>${btn}</div>`;
   }
-  const header = (title, sub) => `<header class="top"><div><div class="sub">${esc(sub || '')}</div><h1>${esc(title)}</h1></div><button class="iconbtn" data-go="mais" aria-label="Ajustes">${I.gear}</button></header>`;
+  const header = (title, sub) => `<header class="top"><div><div class="sub"><img src="mark.png" alt="Fluxo">${esc(sub || '')}</div><h1>${esc(title)}</h1></div><button class="iconbtn" data-go="mais" aria-label="Ajustes">${I.gear}</button></header>`;
 
   /* =========================================================
    * Tela: Início (painel)
@@ -284,7 +286,8 @@
     const periods = [['hoje', 'Hoje'], ['semana', 'Semana'], ['mes', 'Mês'], ['mesAnterior', 'Mês anterior'], ['custom', 'Período…']];
 
     let h = header(name, new Intl.DateTimeFormat('pt-BR', { weekday: 'long', day: 'numeric', month: 'long' }).format(t));
-    h += `<section class="card hero"><div class="lbl">Saldo disponível</div><div class="big num ${cash < 0 ? 'out' : ''}">${esc(fmt(cash))}</div>
+    const syncTag = S.settings.hid ? `<span class="sync ${cloudStatus === 'sincronizado' || cloudStatus === 'enviando' ? '' : 'off'}"><i></i>${esc(STATUS_LABEL[cloudStatus] || cloudStatus)}</span>` : '';
+    h += `<section class="card hero"><div class="top"><div class="lbl">Saldo disponível${multi() ? ' · casa' : ''}</div>${syncTag}</div><div class="big num ${cash < 0 ? 'out' : ''}">${esc(fmt(cash))}</div>
       <div class="note">${debt ? `Cartões: ${esc(fmt(debt))} em faturas a pagar` : 'Contas e carteira, sem cartões de crédito'}</div>
       <div class="quick noprint">
         <button data-act="new" data-k="in"><span class="in">${I.plus}</span>Entrada</button>
@@ -359,14 +362,15 @@
     if (multi()) h += `<div class="chips" style="margin-top:-6px">${[['todos', 'Todos'], ...S.members.map((m) => [m.uid, m.uid === meKey() ? 'Eu' : m.name.split(' ')[0]])].map(([k, l]) => `<button class="chip ${ui.person === k ? 'on' : ''}" data-act="person" data-k="${esc(k)}">${esc(l)}</button>`).join('')}</div>`;
     let list = S.txs.filter((x) => (f === 'todos' || x.kind === f) && (ui.person === 'todos' || !multi() || personKey(x) === ui.person));
     if (q) list = list.filter((x) => P.norm([x.desc, x.party, x.text, C.catName(S, x.categoryId), accName(x.accountId), fmt(x.amount)].join(' ')).includes(q));
-    list.sort((a, b) => b.date.localeCompare(a.date) || (b.createdAt || 0) - (a.createdAt || 0));
+    // realizados do mais novo para o mais antigo; previstos (datas futuras) no fim, do mais próximo ao mais distante
+    list.sort((a, b) => { const fa = a.date > ts, fb = b.date > ts; if (fa !== fb) return fa ? 1 : -1; if (fa) return a.date.localeCompare(b.date); return b.date.localeCompare(a.date) || (b.createdAt || 0) - (a.createdAt || 0); });
     if (!list.length) return h + `<div class="empty">${q ? 'Nada encontrado para essa busca.' : 'Nenhum lançamento ainda. Toque em + para registrar.'}</div>`;
     const shown = list.slice(0, ui.limit);
     let cur = null, group = [];
     const flushGroup = () => {
       if (!group.length) return;
       const tt = C.totals(group);
-      h += `<div class="day"><span>${esc(C.fmtDateLong(cur))}${cur > ts ? ' · previsto' : ''}</span><span class="num">${tt.in ? '+' + esc(fmt(tt.in)) + ' ' : ''}${tt.out ? '−' + esc(fmt(tt.out)) : ''}</span></div><section class="card" style="padding:4px 16px"><div class="list">${group.map(txRow).join('')}</div></section>`;
+      h += `<div class="day"><span>${cur === ts ? 'Hoje, ' : cur === P.ymd(P.addDays(today(), -1)) ? 'Ontem, ' : ''}${esc(C.fmtDateLong(cur))}${cur > ts ? ' · previsto' : ''}</span><span class="num">${tt.in ? '+' + esc(fmt(tt.in)) + ' ' : ''}${tt.out ? '−' + esc(fmt(tt.out)) : ''}</span></div><section class="card" style="padding:4px 16px"><div class="list">${group.map(txRow).join('')}</div></section>`;
       group = [];
     };
     for (const x of shown) { if (x.date !== cur) { flushGroup(); cur = x.date; } group.push(x); }
@@ -394,12 +398,13 @@
     h += `<div class="seg noprint">${[['dia', 'Dia'], ['semana', 'Semana'], ['mes', 'Mês'], ['ano', 'Ano']].map(([k, l]) => `<button class="${ui.rep.unit === k ? 'on' : ''}" data-act="repUnit" data-k="${k}">${l}</button>`).join('')}</div>`;
     h += `<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px"><button class="iconbtn noprint" data-act="repNav" data-k="-1" aria-label="Anterior">${I.left}</button><b style="font-size:18px">${esc(rr.label)}</b><button class="iconbtn noprint" data-act="repNav" data-k="1" aria-label="Próximo" ${ui.rep.offset >= 0 ? 'disabled style="opacity:.3"' : ''}>${I.right}</button></div>`;
     h += `<div id="report">`;
-    h += `<div class="stats">
-      <div class="stat"><div class="k">Recebido</div><div class="v num in">${esc(fmt(r.in))}</div><div class="d">antes: ${esc(fmt(r.prev.in))}</div></div>
-      <div class="stat"><div class="k">Gasto</div><div class="v num out">${esc(fmt(r.out))}</div><div class="d">antes: ${esc(fmt(r.prev.out))}</div></div>
-      <div class="stat"><div class="k">Resultado</div><div class="v num ${r.net < 0 ? 'out' : ''}">${esc(C.fmtSigned(r.net))}</div><div class="d">antes: ${esc(C.fmtSigned(r.prev.net))}</div></div>
-    </div>`;
-    h += `<section class="card"><div class="grid2"><div><div class="muted" style="font-size:13px">Renda comprometida</div><div style="font-size:26px;font-weight:700" class="num">${r.committed == null ? '—' : String(r.committed).replace('.', ',') + '%'}</div><div class="muted" style="font-size:12px">saídas ÷ entradas</div></div><div><div class="muted" style="font-size:13px">Saldo ao final</div><div style="font-size:26px;font-weight:700" class="num">${esc(fmt(r.endBalance))}</div><div class="muted" style="font-size:12px">${r.count} lançamentos</div></div></div></section>`;
+    const pct = r.committed == null ? null : Math.min(100, r.committed);
+    h += `<section class="card hero"><div class="lbl">Resultado ${ui.rep.unit === 'dia' ? 'do dia' : ui.rep.unit === 'semana' ? 'da semana' : ui.rep.unit === 'ano' ? 'do ano' : 'do mês'}</div>
+      <div class="big num" style="font-size:clamp(30px,10vw,40px);margin:6px 0 14px">${esc(C.fmtSigned(r.net))}</div>
+      <div class="trio"><div><div class="k">Recebido</div><div class="v" style="color:#4ade9a">${esc(fmt(r.in))}</div></div><div><div class="k">Gasto</div><div class="v" style="color:#ff8a80">${esc(fmt(r.out))}</div></div><div><div class="k">Renda gasta</div><div class="v">${pct == null ? '—' : String(r.committed).replace('.', ',') + '%'}</div></div></div>
+      ${pct == null ? '' : `<div class="bar" role="img" aria-label="${String(r.committed).replace('.', ',')}% da renda gasta"><div style="width:${pct}%"></div></div>`}
+      <div class="note" style="margin-top:12px">Antes: ${esc(C.fmtSigned(r.prev.net))} · saldo ao final ${esc(fmt(r.endBalance))} · ${r.count} lançamentos</div></section>`;
+
     if (!r.count) h += `<div class="empty">Nenhum lançamento neste período.</div>`;
     if (r.categories.length) {
       const top = r.categories[0].value;
@@ -432,6 +437,7 @@
   function msgHtml(m) {
     if (m.me) return `<div class="msg me">${esc(m.text)}</div>`;
     const rows = (m.rows || []).map((r) => r.ask ? `<div><button data-act="askq" data-q="${esc(r.label)}">${esc(r.label)}</button></div>` : `<div><span>${esc(r.label)}${r.note ? `<em>${esc(r.note)}</em>` : ''}</span><b>${esc(r.value)}</b></div>`).join('');
+    if (m.ok) return `<div class="msg bot ok"><b class="okh">${I.check} ${esc(m.ok)}</b>${esc(m.text)}</div>`;
     return `<div class="msg bot">${esc(m.text)}${rows ? `<div class="rows">${rows}</div>` : ''}</div>`;
   }
   function viewAssistente() {
@@ -458,7 +464,8 @@
     pushChat({ me: true, text });
     if (looksLikeCommand(text)) {
       const res = await submitPhrase(text, { fromChat: true });
-      pushChat({ text: res });
+      const saved = /registrada/.test(res);
+      pushChat(saved ? { ok: res.split(':')[0], text: res.slice(res.indexOf(':') + 1).trim() + ' Toque no lançamento no Extrato para corrigir.' } : { text: res });
     } else {
       const a = C.answer(text, S, today());
       pushChat({ text: a.text, rows: a.rows });
@@ -479,7 +486,7 @@
     for (const a of S.accounts) {
       const isCard = a.type === 'credito';
       const val = isCard ? C.cardFaturas(S, a, t).debt : C.accountBalance(S, a, todayStr());
-      h += `<button class="item" data-act="accEdit" data-id="${esc(a.id)}"><span class="dot" style="background:${isCard ? 'var(--tr)' : '#495057'}">${esc(initials(a.name))}</span><span class="main"><div class="t">${esc(a.name)}${a.archived ? ' <span class="tag">arquivada</span>' : ''}${a.id === S.settings.defaultAccountId ? ' <span class="tag">padrão</span>' : ''}</div><div class="s">${esc(TYPE_LABEL[a.type] || a.type)}${a.institution ? ' · ' + esc(a.institution) : ''}${multi() || a.owner === 'casa' ? ' · ' + esc(ownerLabel(a.owner)) : ''}${isCard ? ` · fecha dia ${a.closingDay} · vence dia ${a.dueDay}` : ''}</div></span><span class="amt num ${isCard && val ? 'out' : val < 0 ? 'out' : ''}">${isCard ? (val ? '−' + esc(fmt(val)) : esc(fmt(0))) + '<small>a pagar</small>' : esc(fmt(val))}</span></button>`;
+      h += `<button class="item" data-act="accEdit" data-id="${esc(a.id)}"><span class="dot" style="background:${isCard ? 'var(--tr)' : '#495057'}">${esc(initials(a.name))}</span><span class="main"><div class="t">${esc(a.name)}${a.archived ? ' <span class="tag">arquivada</span>' : ''}${multi() || a.owner === 'casa' ? ` <span class="tag ${a.owner === 'casa' ? 'brand' : ''}">${esc(ownerLabel(a.owner))}</span>` : ''}${a.id === S.settings.defaultAccountId ? ' <span class="tag">padrão</span>' : ''}</div><div class="s">${esc(TYPE_LABEL[a.type] || a.type)}${a.institution ? ' · ' + esc(a.institution) : ''}${isCard ? ` · fecha dia ${a.closingDay} · vence dia ${a.dueDay}` : ''}</div></span><span class="amt num ${isCard && val ? 'out' : val < 0 ? 'out' : ''}">${isCard ? (val ? '−' + esc(fmt(val)) : esc(fmt(0))) + '<small>a pagar</small>' : esc(fmt(val))}</span></button>`;
     }
     h += `</div></section>`;
     // recorrentes
@@ -687,10 +694,11 @@
     const tx = editing ? S.txs.find((x) => x.id === formCtx.id) : null;
     let h = `<h3>${editing ? 'Editar lançamento' : 'Confirmar lançamento'} <button class="iconbtn" data-act="close" aria-label="Fechar">${I.x}</button></h3>`;
     if (d.text) h += `<div class="muted" style="font-size:14px;margin:-6px 0 12px">“${esc(d.text)}”</div>`;
-    const msgs = issues.map((i) => ISSUE_MSG[i]).filter(Boolean);
+    const msgs = issues.filter((i) => i === 'tipo' || i === 'cartao').map((i) => ISSUE_MSG[i]);
     if (msgs.length) h += `<div class="notice">${msgs.map(esc).join('<br>')}</div>`;
+    const fmsg = (k) => (issues.includes(k) ? `<small class="fmsg">${esc(ISSUE_MSG[k])}</small>` : '');
     h += `<div class="seg">${[['out', 'Saída'], ['in', 'Entrada'], ['transfer', 'Transferência']].map(([k, l]) => `<button class="${d.kind === k ? 'on' : ''}" data-act="fKind" data-k="${k}">${l}</button>`).join('')}</div>`;
-    h += `<label class="f"><span>${d.installments > 1 ? 'Valor total da compra' : 'Valor'}</span><input class="inp money num${flag('valor')}" data-k="amount" inputmode="decimal" placeholder="0,00" value="${esc(moneyInput(d.amount))}" autocomplete="off"></label>`;
+    h += `<label class="f"><span>${d.installments > 1 ? 'Valor total da compra' : 'Valor'}</span><input class="inp money num${flag('valor')}" data-k="amount" inputmode="decimal" placeholder="0,00" value="${esc(moneyInput(d.amount))}" autocomplete="off">${fmsg('valor')}</label>`;
     if (isT) {
       h += `<div class="grid2"><label class="f"><span>De</span><select class="inp" data-k="accountId">${accs.map((a) => `<option value="${esc(a.id)}" ${a.id === d.accountId ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label>
         <label class="f"><span>Para</span><select class="inp${flag('cartao')}" data-k="toAccountId">${accs.map((a) => `<option value="${esc(a.id)}" ${a.id === d.toAccountId ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label></div>`;
@@ -699,9 +707,9 @@
     } else {
       h += `<label class="f"><span>Descrição</span><input class="inp" data-k="desc" value="${esc(d.desc)}" placeholder="${d.kind === 'in' ? 'Ex.: Serviço de instalação' : 'Ex.: Padaria'}"></label>`;
       h += `<label class="f"><span>${d.kind === 'in' ? 'Cliente ou pagador' : 'Estabelecimento ou destinatário'}</span><input class="inp" data-k="party" value="${esc(d.party)}" placeholder="Opcional"></label>`;
-      h += `<label class="f"><span>Categoria</span><select class="inp${flag('categoria')}" data-k="categoryId">${cats.map((c) => `<option value="${esc(c.id)}" ${c.id === d.categoryId ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></label>`;
+      h += `<label class="f"><span>Categoria</span><select class="inp${flag('categoria')}" data-k="categoryId">${cats.map((c) => `<option value="${esc(c.id)}" ${c.id === d.categoryId ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select>${fmsg('categoria')}</label>`;
     }
-    h += `<div class="grid2"><label class="f"><span>Data</span><input class="inp${flag('data')}" type="date" data-k="date" value="${esc(d.date)}"></label>`;
+    h += `<div class="grid2"><label class="f"><span>Data</span><input class="inp${flag('data')}" type="date" data-k="date" value="${esc(d.date)}">${fmsg('data')}</label>`;
     if (!isT) h += `<label class="f"><span>Conta</span><select class="inp" data-k="accountId">${accs.map((a) => `<option value="${esc(a.id)}" ${a.id === d.accountId ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label></div>`;
     else h += `<label class="f"><span>Forma</span><select class="inp" data-k="method">${['transferencia', 'pix', 'dinheiro', 'boleto'].map((m) => `<option value="${m}" ${m === d.method ? 'selected' : ''}>${C.METHOD_LABEL[m]}</option>`).join('')}</select></label></div>`;
     if (!isT) {
@@ -718,7 +726,7 @@
     }
     if (d.date > todayStr()) h += `<div class="muted" style="font-size:13px;margin-bottom:10px">Data futura: fica como previsto e só entra no saldo nesse dia.</div>`;
     if (tx && tx.installment) h += `<div class="muted" style="font-size:13px;margin-bottom:10px">Parcela ${tx.installment.n} de ${tx.installment.total}. Alterações valem só para esta parcela.</div>`;
-    h += `<div class="btns">${editing ? `<button class="btn danger" data-act="fDelete">Excluir</button>` : '<button class="btn" data-act="close">Cancelar</button>'}<button class="btn primary" data-act="fSave">Salvar</button></div>`;
+    h += `<div class="btns">${editing ? `<button class="btn danger" data-act="fDelete">Excluir</button>` : '<button class="btn" data-act="close">Cancelar</button>'}<button class="btn primary" data-act="fSave" style="flex:2">Salvar ${d.kind === 'in' ? 'entrada' : d.kind === 'out' ? 'saída' : 'transferência'}</button></div>`;
     return h;
   }
   function readForm() {
@@ -1128,8 +1136,8 @@
     } else {
       h += `<div class="list">${(S.members.length ? S.members : [{ uid: meKey(), name: myName() }]).map((m) => `<div class="item"><span class="dot" style="background:var(--tr)">${esc(initials(m.name))}</span><span class="main"><div class="t">${esc(m.name)}${m.uid === meKey() ? ' <span class="tag">você</span>' : ''}</div></span></div>`).join('')}</div>`;
       if (cloudErr) h += `<div class="notice" style="margin-top:10px">${esc(cloudErr)} <button class="mini" data-act="cloudRetry">Tentar de novo</button></div>`;
-      if ((S.members || []).length < 6) h += `<div class="muted" style="font-size:13px;margin:10px 0 6px">Código de convite</div><div style="font:600 17px ui-monospace,Menlo,monospace;letter-spacing:.04em;overflow-wrap:anywhere">${esc(FluxoSync.fmtCode(S.settings.hid))}</div>`;
-      h += `<div class="btns" style="margin-top:10px"><button class="btn" data-act="signOut">Sair da conta</button><button class="btn primary" data-act="houseShare">Convidar</button></div>`;
+      if ((S.members || []).length < 6) h += `<div class="muted" style="font-size:13px;margin:10px 0 6px">Código de convite</div><div class="code">${esc(FluxoSync.fmtCode(S.settings.hid))}</div>`;
+      h += `<div class="btns" style="margin-top:10px"><button class="btn" data-act="signOut">Sair da conta</button><button class="btn brand" data-act="houseShare">Convidar</button></div>`;
       h += `<div class="muted" style="font-size:13px;margin-top:8px">Conectado como ${esc(S.settings.email)}. Funciona sem internet: o que você lançar sobe quando a conexão voltar.</div>`;
     }
     return h + '</section>';
@@ -1368,9 +1376,11 @@
     ui.view = VIEWS_OK.includes(v) ? v : 'inicio';
     render();
     if (S.settings.lock) showLock();
+    const welcome = !S.settings.onboarded && !S.txs.length && !S.settings.hid;
+    if (welcome) showWelcome();
     const fromIcon = new URLSearchParams(location.search).get('origem') === 'icone';
     if (fromIcon) history.replaceState(null, '', location.pathname + '#' + ui.view);
-    if (fromIcon && S.settings.quickStart && !S.settings.lock && ui.view !== 'assistente') openQuick();
+    if (fromIcon && !welcome && S.settings.quickStart && !S.settings.lock && ui.view !== 'assistente') openQuick();
     initCloud();
     if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
       const hadController = !!navigator.serviceWorker.controller;
@@ -1378,6 +1388,21 @@
       let refreshing = !hadController; // na primeira instalação não há o que recarregar
       navigator.serviceWorker.addEventListener('controllerchange', () => { if (refreshing) return; refreshing = true; toast('Nova versão instalada.', { label: 'Recarregar', fn: () => location.reload() }); });
     }
+  }
+  function showWelcome() {
+    const el = document.createElement('div'); el.id = 'welcome'; el.setAttribute('role', 'dialog'); el.setAttribute('aria-label', 'Boas-vindas');
+    el.innerHTML = `<div class="top"><img src="mark-white.png" alt="Fluxo" style="height:44px;width:auto"><h1>Fale o que gastou.<br>O Fluxo cuida do resto.</h1><p>Controle financeiro da casa em uma frase, com voz, para você e quem divide as contas com você.</p></div>
+      <ol><li><span>${I.mic}</span><span><b>Fale ou escreva</b><small>“Gastei 45 na padaria.” Valor, categoria e data saem da frase.</small></span></li>
+      <li><span>${I.check}</span><span><b>Confira em um toque</b><small>O que ficou em dúvida aparece marcado. O resto já vem certo.</small></span></li>
+      <li><span>${I.chart}</span><span><b>Veja para onde vai</b><small>Saldo, mês, categorias e quem gastou, da casa ou de cada um.</small></span></li></ol>
+      <div class="acts"><button class="btn primary block" data-w="start">Começar</button><button class="btn block" style="background:transparent" data-w="login">Já tenho conta · entrar</button></div>`;
+    el.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-w]'); if (!b) return;
+      S.settings.onboarded = true; save(); el.remove();
+      if (b.dataset.w === 'login') { go('mais'); if (cloud) openAuth('in'); else toast('Configure a nuvem para entrar com sua conta.'); }
+      else openQuick();
+    });
+    document.body.appendChild(el);
   }
   // exposto para testes automáticos
   window.__fluxo = { get state() { return S; }, submitPhrase, chatSend, go, flush, get engine() { return engine; } };
