@@ -4,14 +4,14 @@
  */
 (() => {
   'use strict';
-  const P = window.FluxoParser, C = window.FluxoCore;
+  const P = window.FluxoParser, C = window.FluxoCore, L = window.FluxoPlans;
   const { fmt, fmtDate } = C;
   const app = document.getElementById('app');
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
   const today = () => { const d = new Date(); d.setHours(12, 0, 0, 0); return d; };
   const todayStr = () => P.ymd(today());
-  const VERSION = '1.3.0';
+  const VERSION = '1.4.0';
   const IOS_APP = window.navigator.standalone === true;
 
   /* =========================================================
@@ -70,7 +70,7 @@
       { id: 'cc', name: 'Conta corrente', type: 'corrente', institution: '', initialBalance: 0 },
     ],
     categories: P.DEFAULT_CATEGORIES.map((c) => ({ ...c, kw: [...c.kw] })),
-    txs: [], recurring: [], learn: {}, chat: [], members: [], sync: { hid: null, shadow: {} },
+    txs: [], recurring: [], learn: {}, chat: [], members: [], sync: { hid: null, shadow: {} }, goals: [], debts: [], budget: { ...L.DEFAULT_BUDGET },
   });
   // Garante que dados antigos ou restaurados tenham todos os campos
   function migrate(s) {
@@ -81,6 +81,9 @@
     if (!s.categories.length) s.categories = base.categories;
     s.learn = s.learn || {};
     s.members = Array.isArray(s.members) ? s.members : [];
+    s.goals = Array.isArray(s.goals) ? s.goals : [];
+    s.debts = Array.isArray(s.debts) ? s.debts : [];
+    s.budget = { ...L.DEFAULT_BUDGET, ...(s.budget || {}) };
     s.sync = s.sync && typeof s.sync === 'object' ? s.sync : { hid: null, shadow: {} };
     s.sync.shadow = s.sync.shadow || {};
     for (const a of s.accounts) if (!a.owner) a.owner = s.settings.uid || 'me';
@@ -96,7 +99,7 @@
   /* =========================================================
    * Estado da interface
    * ======================================================= */
-  const ui = { view: 'inicio', period: 'mes', custom: null, filter: 'todos', person: 'todos', search: '', limit: 120, rep: { unit: 'mes', offset: 0 }, draft: null };
+  const ui = { fin: 'relatorios', view: 'inicio', period: 'mes', custom: null, filter: 'todos', person: 'todos', search: '', limit: 120, rep: { unit: 'mes', offset: 0 }, draft: null };
   const VIEWS_OK = ['inicio', 'extrato', 'relatorios', 'assistente', 'mais'];
 
   /* =========================================================
@@ -242,6 +245,12 @@
     const cat = catOf(t.categoryId);
     const color = t.kind === 'transfer' ? 'var(--tr)' : cat ? cat.color : '#868e96';
     const future = t.date > todayStr();
+    const debt = t.debtId && (S.debts || []).find((x) => x.id === t.debtId), goal = t.goalId && (S.goals || []).find((x) => x.id === t.goalId);
+    if (debt || goal || t.debtId || t.goalId) {
+      const inc = debt ? debt.direction === 'me_devem' : t.goalOp === 'resgate';
+      const sub2 = debt ? (inc ? `${esc(debt.person || 'Devedor')} → ${esc(accName(t.toAccountId))}` : `${esc(accName(t.accountId))} → ${esc(debt.person || 'credor')}`) : goal ? (inc ? `Meta → ${esc(accName(t.toAccountId))}` : `${esc(accName(t.accountId))} → meta`) : 'vínculo removido';
+      return `<button class="item" data-act="edit" data-id="${esc(t.id)}"><span class="dot" style="background:${debt || t.debtId ? 'var(--tr)' : 'var(--accent)'}">${debt || t.debtId ? '⇄' : '★'}</span><span class="main"><div class="t">${esc(t.desc)} <span class="tag ${goal ? 'brand' : ''}">${t.debtId ? 'dívida' : 'meta'}</span>${t.date > todayStr() ? ' <span class="tag warn">previsto</span>' : ''}</div><div class="s">${multi() ? `<b style="font-weight:600;color:var(--ink)">${esc(personName(personKey(t)).split(' ')[0])}</b> · ` : ''}${sub2}</div></span><span class="amt num ${inc ? 'in' : 'tr'}">${inc ? '+' : '−'}${esc(fmt(t.amount))}</span></button>`;
+    }
     const sub = t.kind === 'transfer'
       ? `${esc(accName(t.accountId))} → ${esc(accName(t.toAccountId))}`
       : [cat ? cat.name : 'Sem categoria', accName(t.accountId), C.METHOD_LABEL[t.method]].filter(Boolean).map(esc).join(' · ');
@@ -324,6 +333,18 @@
       h += `<section class="card"><h2>Onde foi o dinheiro <small>${esc(r.label)}</small></h2><div class="bars">${cats.map((c) => `<div class="row"><div class="l"><span>${esc(c.name)}</span><b class="num">${esc(fmt(c.value))}</b></div><div class="track"><div class="fill" style="width:${((c.value / top) * 100).toFixed(1)}%;background:${esc(c.color)}"></div></div></div>`).join('')}</div></section>`;
     }
 
+    {
+      const b = L.budget(S, t), gs = S.goals || [], ds = (S.debts || []).filter((d) => !L.debtStatus(S, d).done), f = L.forecast(S, t, 3), lastF = f.months[f.months.length - 1];
+      const gp = gs.length ? Math.round(gs.reduce((s, g) => s + L.goalStatus(S, g, t).pct, 0) / gs.length) : 0;
+      const owe = ds.filter((d) => d.direction !== 'me_devem').reduce((s, d) => s + L.debtStatus(S, d).remaining, 0);
+      const pr = (k, title, sub, val) => `<button class="item" data-act="fin" data-k="${k}"><span class="main"><div class="t">${title}</div><div class="s">${sub}</div></span><span class="amt num">${val}</span></button>`;
+      h += `<section class="card"><h2>Planejamento <small>${esc(C.MONTH_NAMES[t.getMonth()])}</small></h2><div class="list">
+        ${pr('orcamento', 'Orçamento 50/30/20', b.base ? b.groups.map((g) => `${g.name.split(' ')[0]} ${Math.round(g.pct)}%`).join(' · ') : 'Sem renda registrada no mês', b.base ? esc(fmt(Math.max(0, b.groups[0].limit + b.groups[1].limit - b.groups[0].used - b.groups[1].used))) + '<small>livre p/ gastar</small>' : '—')}
+        ${pr('metas', 'Metas', gs.length ? `${gs.length} meta${gs.length > 1 ? 's' : ''} · ${gp}% em média` : 'Nenhuma meta ainda', gs.length ? esc(fmt(gs.reduce((s, g) => s + L.goalStatus(S, g, t).saved, 0))) + '<small>guardado</small>' : 'Criar')}
+        ${pr('dividas', 'Dívidas', ds.length ? `${ds.length} em aberto` : 'Nenhuma dívida em aberto', ds.length ? esc(fmt(owe)) + '<small>a quitar</small>' : '—')}
+        ${pr('previsao', 'Previsão', `saldo no fim de ${esc(lastF.label)}`, `<span class="${lastF.end < 0 ? 'out' : ''}">${esc(fmt(lastF.end))}</span>`)}
+      </div></section>`;
+    }
     const com = C.commitments(S, t, 30);
     h += `<section class="card"><h2>Próximos compromissos <small>30 dias</small></h2>${com.length ? `<div class="list">${com.slice(0, 5).map(commitmentRow).join('')}</div>` : '<div class="muted" style="font-size:14px">Nada previsto. Cadastre contas fixas em Ajustes › Recorrentes.</div>'}</section>`;
 
@@ -390,11 +411,102 @@
     const s = new Date(t.getFullYear(), t.getMonth() + offset, 1), e = new Date(t.getFullYear(), t.getMonth() + offset + 1, 0);
     return { from: P.ymd(s), to: P.ymd(e), label: C.monthLabel(P.ymd(s).slice(0, 7)).replace(/^./, (c) => c.toUpperCase()) };
   }
+  const FIN = [['relatorios', 'Relatórios'], ['orcamento', 'Orçamento'], ['metas', 'Metas'], ['dividas', 'Dívidas'], ['previsao', 'Previsão']];
+  function finHeader(sub) {
+    return header('Finanças', sub) + `<div class="chips noprint" role="tablist" aria-label="Seções">${FIN.map(([k, l]) => `<button class="chip ${ui.fin === k ? 'on' : ''}" data-act="finSec" data-k="${k}" role="tab" aria-selected="${ui.fin === k}">${l}</button>`).join('')}</div>`;
+  }
+  const barRow = (pct, color) => `<div class="track" style="height:10px;border-radius:5px;background:var(--card2);overflow:hidden;margin:8px 0"><div style="height:100%;border-radius:5px;width:${Math.max(0, Math.min(100, pct)).toFixed(1)}%;background:${color}"></div></div>`;
+  function viewOrcamento() {
+    const b = L.budget(S, today());
+    let h = finHeader('Orçamento 50/30/20');
+    h += `<section class="card hero"><div class="top"><div class="lbl">Renda base de ${esc(C.MONTH_NAMES[P.parseYmd(b.from).getMonth()])}</div><button class="mini" style="background:var(--hero-btn);color:#fff" data-act="budgetCfg">Ajustar</button></div>
+      <div class="big num" style="font-size:clamp(30px,10vw,40px)">${esc(fmt(b.base))}</div>
+      <div class="note">${b.fixed ? 'Renda fixa definida por você' : `Recebido ${esc(fmt(b.received))}${b.expected ? ` + previsto ${esc(fmt(b.expected))}` : ''}`} · divisão ${b.cfg.needs}/${b.cfg.wants}/${b.cfg.save}</div></section>`;
+    if (!b.base) h += `<div class="notice">Ainda não há renda neste mês. Lance uma entrada, cadastre o salário em Recorrentes ou defina uma renda fixa em Ajustar.</div>`;
+    for (const g of b.groups) {
+      const color = g.id === 'save' ? 'var(--in)' : g.state === 'estourou' ? 'var(--out)' : g.state === 'atencao' ? 'var(--warn)' : 'var(--accent)';
+      const left = g.limit - g.used;
+      const line = g.id === 'save'
+        ? (g.used >= g.limit ? `Meta do mês atingida: ${esc(fmt(g.used))}` : `Guardado e pago: ${esc(fmt(g.used))}. Faltam ${esc(fmt(left))} para os ${g.percent}%`)
+        : left >= 0 ? `Gasto ${esc(fmt(g.used))} · restam <b>${esc(fmt(left))}</b>` : `Passou <b class="out">${esc(fmt(-left))}</b> do limite`;
+      h += `<section class="card"><h2>${esc(g.name)} <small>${g.percent}% · ${esc(fmt(g.limit))}</small></h2>${barRow(g.limit ? (g.used / g.limit) * 100 : 0, color)}
+        <div style="font-size:14px">${line}${g.state === 'atencao' ? ' <span class="tag warn">perto do limite</span>' : g.state === 'estourou' ? ' <span class="tag warn">acima do limite</span>' : ''}</div>
+        <div class="muted" style="font-size:13px;margin-top:2px">${esc(g.hint)}</div>`;
+      if (g.items.length) h += `<div class="list" style="margin-top:8px">${g.items.slice(0, 8).map((it) => `<div class="item"><span class="dot" style="background:${esc(it.color || '#868e96')};width:12px;height:12px"></span><span class="main"><div class="t" style="font-weight:500">${esc(it.name)}</div></span><span class="amt num" style="font-weight:600">${esc(fmt(it.spent))}<small>de ${esc(fmt(it.suggested))} sugeridos</small></span></div>`).join('')}</div>`;
+      h += `</section>`;
+    }
+    h += `<div class="muted" style="font-size:13px;padding:0 4px 8px">A sugestão por categoria divide o limite do grupo pelo peso de cada categoria nos últimos 3 meses. Para mudar o grupo de uma categoria, vá em Ajustes › Categorias.</div>`;
+    return h;
+  }
+  function viewMetas() {
+    let h = finHeader('Metas financeiras');
+    const gs = S.goals || [];
+    h += `<div class="btns" style="margin:0 0 12px"><button class="btn primary block" data-act="goalNew">${I.plus} Nova meta</button></div>`;
+    if (!gs.length) return h + `<div class="empty">Crie uma meta (viagem, reserva de emergência, carro) e registre aportes com frases como “guardei 200 para a viagem”.</div>`;
+    const t = today();
+    for (const g of gs) {
+      const s = L.goalStatus(S, g, t);
+      const tip = s.done ? 'Meta alcançada.' : s.late ? `Prazo passou: faltam ${esc(fmt(s.remaining))}.` : s.perMonth ? `Guarde ${esc(fmt(s.perMonth))} por mês até ${esc(L.ymLabel(g.deadline))}.` : `Faltam ${esc(fmt(s.remaining))}.`;
+      const pace = s.pace > 0 && !s.done ? ` No ritmo atual (${esc(fmt(s.pace))}/mês), chega em ${esc(L.ymLabel(s.eta || P.ymd(t).slice(0, 7)))}.` : '';
+      h += `<section class="card"><h2>${esc(g.name)} <small>${g.deadline ? 'até ' + esc(L.ymLabel(g.deadline)) : 'sem prazo'}</small></h2>
+        <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px"><b class="num" style="font-size:24px;letter-spacing:-.02em">${esc(fmt(s.saved))}</b><span class="muted num" style="font-size:14px">de ${esc(fmt(g.target))} · ${Math.round(s.pct)}%</span></div>
+        ${barRow(s.pct, s.done ? 'var(--in)' : 'var(--accent)')}
+        <div style="font-size:14px">${tip}<span class="muted">${pace}</span></div>
+        <div class="btns" style="margin-top:12px"><button class="btn" data-act="goalTake" data-id="${esc(g.id)}">Resgatar</button><button class="btn" data-act="goalEdit" data-id="${esc(g.id)}">Editar</button><button class="btn primary" data-act="goalAdd" data-id="${esc(g.id)}">Guardar</button></div></section>`;
+    }
+    return h;
+  }
+  function viewDividas() {
+    let h = finHeader('Dívidas e quitação');
+    const ds = S.debts || [];
+    const owe = ds.filter((d) => d.direction !== 'me_devem'), owed = ds.filter((d) => d.direction === 'me_devem');
+    const sum = (arr) => arr.reduce((s, d) => s + L.debtStatus(S, d).remaining, 0);
+    h += `<section class="card hero"><div class="lbl">Você deve</div><div class="big num" style="font-size:clamp(30px,10vw,40px)">${esc(fmt(sum(owe)))}</div><div class="note">${owed.length ? `A receber: ${esc(fmt(sum(owed)))} · ` : ''}${ds.filter((d) => !L.debtStatus(S, d).done).length} em aberto</div></section>`;
+    h += `<div class="btns" style="margin:0 0 12px"><button class="btn primary block" data-act="debtNew">${I.plus} Nova dívida</button></div>`;
+    if (!ds.length) return h + `<div class="empty">Cadastre uma dívida (valor, credor ou devedor). Depois, frases como “paguei 50 do empréstimo Diego” abatem sozinhas.</div>`;
+    const sorted = ds.slice().sort((a, b) => Number(L.debtStatus(S, a).done) - Number(L.debtStatus(S, b).done));
+    for (const d of sorted) {
+      const s = L.debtStatus(S, d), inc = d.direction === 'me_devem';
+      const last = s.payments[0];
+      h += `<section class="card"${s.done ? ' style="opacity:.75"' : ''}><h2>${esc(d.name)} <small><span class="tag ${inc ? '' : 'warn'}">${inc ? 'me devem' : 'eu devo'}</span></small></h2>
+        <div class="muted" style="font-size:14px;margin-top:-6px">${inc ? 'Devedor' : 'Credor'}: ${esc(d.person || '—')}${d.installment ? ` · parcela de ${esc(fmt(d.installment))} todo dia ${d.installmentDay || 10}` : ''}${d.dueDate ? ` · até ${esc(fmtDate(d.dueDate))}` : ''}</div>
+        <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-top:10px"><b class="num" style="font-size:24px;letter-spacing:-.02em">${s.done ? 'Quitada' : esc(fmt(s.remaining))}</b><span class="muted num" style="font-size:14px">${inc ? 'recebido' : 'pago'} ${esc(fmt(s.paid))} de ${esc(fmt(d.total))}</span></div>
+        ${barRow(s.pct, 'var(--in)')}
+        <div class="muted" style="font-size:13px">${last ? `Último ${inc ? 'recebimento' : 'pagamento'}: ${esc(fmt(last.amount))} em ${esc(fmtDate(last.date))}` : `Nenhum ${inc ? 'recebimento' : 'pagamento'} ainda`} · ${Math.round(s.pct)}%</div>
+        <div class="btns" style="margin-top:12px"><button class="btn" data-act="debtEdit" data-id="${esc(d.id)}">Detalhes</button>${s.done ? '' : `<button class="btn primary" data-act="debtPay" data-id="${esc(d.id)}" style="flex:2">${inc ? 'Registrar recebimento' : 'Registrar pagamento'}</button>`}</div></section>`;
+    }
+    h += `<div class="muted" style="font-size:13px;padding:0 4px 8px">Dica: escreva ou fale “paguei 50 do empréstimo Diego” ou “quitei o empréstimo do Diego”. O Fluxo reconhece a dívida pelo nome, pela pessoa ou pelas palavras extras que você cadastrou.</div>`;
+    return h;
+  }
+  function viewPrevisao() {
+    const t = today();
+    const f = L.forecast(S, t, 3);
+    const last = f.months[f.months.length - 1];
+    let h = finHeader('Previsão de 3 meses');
+    h += `<section class="card hero"><div class="lbl">Saldo previsto no fim de ${esc(last.label)}</div><div class="big num ${last.end < 0 ? 'out' : ''}" style="font-size:clamp(30px,10vw,40px)">${esc(fmt(last.end))}</div>
+      <div class="note">Hoje: ${esc(fmt(C.cashBalance(S, todayStr())))}${f.negative ? ` · fica negativo em ${esc(f.low.label)}` : ''}</div></section>`;
+    if (f.negative) h += `<div class="notice">Em ${esc(f.low.label)} o saldo previsto fica em ${esc(fmt(f.low.end))}. Reveja gastos variáveis ou adie compras parceladas.</div>`;
+    h += `<section class="card"><h2>Evolução prevista</h2>${lineChart([{ label: 'hoje', value: C.cashBalance(S, todayStr()) }, ...f.months.map((m) => ({ label: m.label, value: m.end }))])}</section>`;
+    for (const m of f.months) {
+      h += `<section class="card"><h2>${esc(m.label)} <small>${m.current ? 'resto do mês' : 'mês inteiro'}</small></h2><div class="list">
+        <div class="item"><span class="main"><div class="t" style="font-weight:500">Entradas previstas</div></span><span class="amt num in">+${esc(fmt(m.ins))}</span></div>
+        <div class="item"><span class="main"><div class="t" style="font-weight:500">Contas fixas e faturas</div></span><span class="amt num out">−${esc(fmt(m.fixed))}</span></div>
+        ${m.debts ? `<div class="item"><span class="main"><div class="t" style="font-weight:500">Parcelas de dívidas</div></span><span class="amt num out">−${esc(fmt(m.debts))}</span></div>` : ''}
+        <div class="item"><span class="main"><div class="t" style="font-weight:500">Dia a dia (média)</div></span><span class="amt num out">−${esc(fmt(m.variable))}</span></div>
+        <div class="item"><span class="main"><div class="t">Saldo no fim do mês</div></span><span class="amt num ${m.end < 0 ? 'out' : ''}" style="font-weight:700">${esc(fmt(m.end))}</span></div></div></section>`;
+    }
+    h += `<div class="muted" style="font-size:13px;padding:0 4px 8px">Como calculo: saldo disponível de hoje + entradas recorrentes − contas recorrentes, faturas a vencer e parcelas de dívidas cadastradas − ${esc(fmt(f.varAvg))} por mês de gastos do dia a dia (média dos últimos 3 meses, sem contar recorrentes e parcelas). Aportes em metas não entram na conta.</div>`;
+    return h;
+  }
   function viewRelatorios() {
+    if (ui.fin === 'orcamento') return viewOrcamento();
+    if (ui.fin === 'metas') return viewMetas();
+    if (ui.fin === 'dividas') return viewDividas();
+    if (ui.fin === 'previsao') return viewPrevisao();
     const rr = repRange();
     const r = C.report(S, rr.from, rr.to, today());
     const unitL = { dia: 'Diário', semana: 'Semanal', mes: 'Mensal', ano: 'Anual' }[ui.rep.unit];
-    let h = header('Relatórios', 'Fechamento ' + unitL.toLowerCase());
+    let h = finHeader('Fechamento ' + unitL.toLowerCase());
     h += `<div class="seg noprint">${[['dia', 'Dia'], ['semana', 'Semana'], ['mes', 'Mês'], ['ano', 'Ano']].map(([k, l]) => `<button class="${ui.rep.unit === k ? 'on' : ''}" data-act="repUnit" data-k="${k}">${l}</button>`).join('')}</div>`;
     h += `<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px"><button class="iconbtn noprint" data-act="repNav" data-k="-1" aria-label="Anterior">${I.left}</button><b style="font-size:18px">${esc(rr.label)}</b><button class="iconbtn noprint" data-act="repNav" data-k="1" aria-label="Próximo" ${ui.rep.offset >= 0 ? 'disabled style="opacity:.3"' : ''}>${I.right}</button></div>`;
     h += `<div id="report">`;
@@ -433,7 +545,7 @@
   /* =========================================================
    * Tela: Assistente
    * ======================================================= */
-  const SUGGESTIONS = ['Quanto gastei com alimentação este mês?', 'Qual foi minha maior despesa?', 'Quanto sobrou neste mês?', 'Quanto posso gastar até o final do mês?', 'Compare meus gastos de novembro e dezembro', 'Quais contas vencem nos próximos dias?'];
+  const SUGGESTIONS = ['Quanto gastei com alimentação este mês?', 'Como está meu orçamento 50/30/20?', 'Quanto falta para quitar minhas dívidas?', 'Como estão minhas metas?', 'Qual a previsão para os próximos meses?', 'Quanto posso gastar até o final do mês?'];
   function msgHtml(m) {
     if (m.me) return `<div class="msg me">${esc(m.text)}</div>`;
     const rows = (m.rows || []).map((r) => r.ask ? `<div><button data-act="askq" data-q="${esc(r.label)}">${esc(r.label)}</button></div>` : `<div><span>${esc(r.label)}${r.note ? `<em>${esc(r.note)}</em>` : ''}</span><b>${esc(r.value)}</b></div>`).join('');
@@ -467,7 +579,7 @@
       const saved = /registrada/.test(res);
       pushChat(saved ? { ok: res.split(':')[0], text: res.slice(res.indexOf(':') + 1).trim() + ' Toque no lançamento no Extrato para corrigir.' } : { text: res });
     } else {
-      const a = C.answer(text, S, today());
+      const a = L.answer(text, S, today()) || C.answer(text, S, today());
       pushChat({ text: a.text, rows: a.rows });
     }
     if (ui.view === 'assistente') { render(); scrollChat(); }
@@ -554,7 +666,7 @@
   /* =========================================================
    * Lançamento rápido: texto e voz
    * ======================================================= */
-  const parseText = (text) => P.parse(text, { today: today(), accounts: activeAccounts(), categories: S.categories, learn: S.learn, defaultAccountId: S.settings.defaultAccountId });
+  const parseText = (text) => L.applyPlans(P.parse(text, { today: today(), accounts: activeAccounts(), categories: S.categories, learn: S.learn, defaultAccountId: S.settings.defaultAccountId }), text, S);
 
   function openQuick(prefill = '', autoVoice = false) {
     const ex = ['gastei 45 na padaria', 'recebi 500 do cliente João', 'paguei 120 de combustível no débito', 'jantar 80 ontem no cartão', 'comprei tênis 600 em 3x', 'transferi 300 para a poupança'];
@@ -662,7 +774,7 @@
     return {
       kind: r.kind, amount: r.amount, date: r.date, desc: r.desc, party: r.party, categoryId: r.categoryId, method: r.method || '',
       accountId: r.accountId || S.settings.defaultAccountId, toAccountId: r.toAccountId || '', installments: r.installments || 1,
-      text: r.text, _suggested: r.categoryId, repeat: false,
+      text: r.text, _suggested: r.categoryId, repeat: false, debtId: r.debtId || null, debtOp: r.debtOp || null, goalId: r.goalId || null, goalOp: r.goalOp || null,
     };
   }
   function blankDraft(kind) {
@@ -675,7 +787,7 @@
   /* =========================================================
    * Formulário de confirmação / edição
    * ======================================================= */
-  const ISSUE_MSG = { valor: 'Não identifiquei o valor.', tipo: 'Não sei se é entrada ou saída — confira o tipo.', data: 'Confira a data: presumi a mais provável.', categoria: 'Não reconheci a categoria — escolha uma e eu aprendo.', cartao: 'Cadastre um cartão de crédito em Ajustes para separar a fatura.' };
+  const ISSUE_MSG = { divida: 'Mais de uma dívida combina com a frase: confira qual é.', meta: 'Mais de uma meta combina com a frase: confira qual é.', valor: 'Não identifiquei o valor.', tipo: 'Não sei se é entrada ou saída — confira o tipo.', data: 'Confira a data: presumi a mais provável.', categoria: 'Não reconheci a categoria — escolha uma e eu aprendo.', cartao: 'Cadastre um cartão de crédito em Ajustes para separar a fatura.' };
   let formCtx = null;
   function openForm(draft, ctx = {}) {
     ui.draft = { ...draft };
@@ -692,6 +804,7 @@
     const cats = S.categories.filter((c) => c.kind === d.kind);
     const editing = formCtx.mode === 'edit';
     const tx = editing ? S.txs.find((x) => x.id === formCtx.id) : null;
+    if (d.debtId || d.goalId) return planFormHtml(editing, tx);
     let h = `<h3>${editing ? 'Editar lançamento' : 'Confirmar lançamento'} <button class="iconbtn" data-act="close" aria-label="Fechar">${I.x}</button></h3>`;
     if (d.text) h += `<div class="muted" style="font-size:14px;margin:-6px 0 12px">“${esc(d.text)}”</div>`;
     const msgs = issues.filter((i) => i === 'tipo' || i === 'cartao').map((i) => ISSUE_MSG[i]);
@@ -729,6 +842,66 @@
     h += `<div class="btns">${editing ? `<button class="btn danger" data-act="fDelete">Excluir</button>` : '<button class="btn" data-act="close">Cancelar</button>'}<button class="btn primary" data-act="fSave" style="flex:2">Salvar ${d.kind === 'in' ? 'entrada' : d.kind === 'out' ? 'saída' : 'transferência'}</button></div>`;
     return h;
   }
+  const cashAccounts = () => activeAccounts().filter((x) => x.type !== 'credito');
+  function planFormHtml(editing, tx) {
+    const d = ui.draft, issues = formCtx.issues;
+    const fmsg = (k) => (issues.includes(k) ? `<small class="fmsg">${esc(ISSUE_MSG[k] || '')}</small>` : '');
+    const isDebt = !!d.debtId;
+    const debt = isDebt ? (S.debts || []).find((x) => x.id === d.debtId) : null;
+    const goal = !isDebt ? (S.goals || []).find((x) => x.id === d.goalId) : null;
+    const incoming = isDebt ? debt && debt.direction === 'me_devem' : d.goalOp === 'resgate';
+    const what = isDebt ? (incoming ? 'recebimento de dívida' : 'pagamento de dívida') : (incoming ? 'resgate da meta' : 'aporte na meta');
+    let h = `<h3>${editing ? 'Editar' : 'Confirmar'} ${what} <button class="iconbtn" data-act="close" aria-label="Fechar">${I.x}</button></h3>`;
+    if (d.text) h += `<div class="muted" style="font-size:14px;margin:-6px 0 12px">“${esc(d.text)}”</div>`;
+    const opts = isDebt
+      ? (S.debts || []).filter((x) => x.id === d.debtId || !L.debtStatus(S, x).done).map((x) => `<option value="${esc(x.id)}" ${x.id === d.debtId ? 'selected' : ''}>${esc(x.name)}${x.person ? ' · ' + esc(x.person) : ''}</option>`).join('')
+      : (S.goals || []).map((x) => `<option value="${esc(x.id)}" ${x.id === d.goalId ? 'selected' : ''}>${esc(x.name)}</option>`).join('');
+    h += `<label class="f"><span>${isDebt ? 'Dívida' : 'Meta'}</span><select class="inp${issues.includes(isDebt ? 'divida' : 'meta') ? ' flag' : ''}" data-k="${isDebt ? 'debtId' : 'goalId'}">${opts}</select>${issues.includes(isDebt ? 'divida' : 'meta') ? `<small class="fmsg">Mais de uma ${isDebt ? 'dívida' : 'meta'} combina com a frase: confira qual é.</small>` : ''}</label>`;
+    if (!isDebt) h += `<div class="seg">${[['aporte', 'Guardar'], ['resgate', 'Resgatar']].map(([k, l]) => `<button class="${(d.goalOp || 'aporte') === k ? 'on' : ''}" data-act="fGoalOp" data-k="${k}">${l}</button>`).join('')}</div>`;
+    h += `<label class="f"><span>Valor</span><input class="inp money num${issues.includes('valor') ? ' flag' : ''}" data-k="amount" inputmode="decimal" placeholder="0,00" value="${esc(moneyInput(d.amount))}" autocomplete="off">${fmsg('valor')}</label>`;
+    const accKey = incoming ? 'toAccountId' : 'accountId';
+    h += `<div class="grid2"><label class="f"><span>${incoming ? 'Entra na conta' : 'Sai da conta'}</span><select class="inp" data-k="${accKey}">${cashAccounts().filter((x) => !goal || x.id !== goal.accountId).map((x) => `<option value="${esc(x.id)}" ${x.id === d[accKey] ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></label>`;
+    h += `<label class="f"><span>Data</span><input class="inp${issues.includes('data') ? ' flag' : ''}" type="date" data-k="date" value="${esc(d.date)}">${fmsg('data')}</label></div>`;
+    const amt = d.amount || 0;
+    if (debt) {
+      const s = L.debtStatus(S, debt);
+      const rem = s.remaining + (editing && tx && tx.debtId === debt.id ? tx.amount : 0);
+      const after = rem - amt;
+      h += `<div class="card" style="margin:0 0 12px;background:var(--card2);box-shadow:none"><div style="display:flex;justify-content:space-between;font-size:14px"><span>${incoming ? 'Falta receber' : 'Saldo devedor'}</span><b class="num">${esc(fmt(rem))}</b></div>
+        <div class="bars"><div class="row" style="margin:8px 0 6px"><div class="track"><div class="fill" style="width:${debt.total ? Math.min(100, ((debt.total - Math.max(0, after)) / debt.total) * 100).toFixed(1) : 0}%;background:var(--in)"></div></div></div></div>
+        <div style="font-size:14px;font-weight:600">${after > 0 ? `Depois ${incoming ? 'deste recebimento' : 'deste pagamento'}: restam ${esc(fmt(after))}` : after === 0 ? 'Este valor quita a dívida.' : `Passa ${esc(fmt(-after))} do saldo da dívida.`}</div></div>`;
+    }
+    if (goal) {
+      const s = L.goalStatus(S, goal, today());
+      const base = s.saved - (editing && tx && tx.goalId === goal.id ? (tx.goalOp === 'resgate' ? -tx.amount : tx.amount) : 0);
+      const after = base + (incoming ? -amt : amt);
+      h += `<div class="card" style="margin:0 0 12px;background:var(--card2);box-shadow:none"><div style="display:flex;justify-content:space-between;font-size:14px"><span>${esc(goal.name)}</span><b class="num">${esc(fmt(after))} de ${esc(fmt(goal.target))}</b></div>
+        <div class="bars"><div class="row" style="margin:8px 0 0"><div class="track"><div class="fill" style="width:${goal.target ? Math.max(0, Math.min(100, (after / goal.target) * 100)).toFixed(1) : 0}%;background:var(--accent)"></div></div></div></div></div>`;
+    }
+    h += `<div class="muted" style="font-size:13px;margin:-2px 0 12px">Não conta como despesa nem receita, como o pagamento de uma fatura. No orçamento 50/30/20, entra em investimentos e dívidas.</div>`;
+    if (!editing) h += `<button class="mini" data-act="fUnlink" style="margin-bottom:12px">Não é ${isDebt ? 'uma dívida' : 'uma meta'}: lançar normal</button>`;
+    h += `<div class="btns">${editing ? `<button class="btn danger" data-act="fDelete">Excluir</button>` : '<button class="btn" data-act="close">Cancelar</button>'}<button class="btn primary" data-act="fSave" style="flex:2">Salvar ${isDebt ? (incoming ? 'recebimento' : 'pagamento') : incoming ? 'resgate' : 'aporte'}</button></div>`;
+    return h;
+  }
+  // Ajusta as contas de um lançamento de dívida ou meta antes de salvar
+  function normalizePlan(d) {
+    const def = (cashAccounts().find((x) => x.id === S.settings.defaultAccountId) || cashAccounts()[0] || {}).id;
+    d.kind = 'transfer'; d.categoryId = null; d.installments = 1; d.repeat = false;
+    if (d.debtId) {
+      const debt = (S.debts || []).find((x) => x.id === d.debtId);
+      d.debtOp = 'pagamento'; d.goalId = null; d.goalOp = null;
+      if (debt && debt.direction === 'me_devem') { d.toAccountId = d.toAccountId || d.accountId || def; d.accountId = null; }
+      else { d.accountId = d.accountId || def; d.toAccountId = null; }
+      if (debt) { d.desc = d.desc && !d.text ? d.desc : debt.name; d.party = debt.person || ''; }
+    } else if (d.goalId) {
+      const goal = (S.goals || []).find((x) => x.id === d.goalId);
+      d.debtId = null; d.debtOp = null; d.goalOp = d.goalOp || 'aporte';
+      if (d.goalOp === 'resgate') { d.toAccountId = d.toAccountId || d.accountId || def; d.accountId = (goal && goal.accountId) || null; }
+      else { d.accountId = d.accountId || def; d.toAccountId = (goal && goal.accountId) || null; }
+      if (goal) d.desc = (d.goalOp === 'resgate' ? 'Resgate · ' : '') + goal.name;
+    }
+    return d;
+  }
   function readForm() {
     if (!sheetEl) return;
     sheetEl.querySelectorAll('[data-k]').forEach((el) => {
@@ -747,7 +920,7 @@
   // Grava o rascunho; retorna os ids criados (para desfazer)
   function commit(d) {
     const now = Date.now();
-    const base = { kind: d.kind, desc: (d.desc || '').trim(), party: (d.party || '').trim(), categoryId: d.kind === 'transfer' ? null : d.categoryId, method: d.method || null, accountId: d.accountId, toAccountId: d.kind === 'transfer' ? d.toAccountId : null, text: d.text || '', createdAt: now, updatedAt: now, by: meKey(), byName: myName() };
+    const base = { kind: d.kind, desc: (d.desc || '').trim(), party: (d.party || '').trim(), categoryId: d.kind === 'transfer' ? null : d.categoryId, method: d.method || null, accountId: d.accountId, toAccountId: d.kind === 'transfer' ? d.toAccountId : null, text: d.text || '', createdAt: now, updatedAt: now, by: meKey(), byName: myName(), debtId: d.debtId || null, debtOp: d.debtOp || null, goalId: d.goalId || null, goalOp: d.goalOp || null };
     if (!base.desc) base.desc = d.kind === 'transfer' ? `${accName(d.accountId)} → ${accName(d.toAccountId)}` : C.catName(S, d.categoryId);
     const ids = [];
     // aprendizado: só quando você corrige a sugestão
@@ -783,13 +956,21 @@
     const d = ui.draft;
     if (!d.amount || d.amount <= 0) { formCtx.issues = [...new Set([...formCtx.issues, 'valor'])]; refreshForm(); toast('Informe o valor.'); return; }
     if (!d.date) { toast('Informe a data.'); return; }
-    if (d.kind === 'transfer' && (!d.toAccountId || d.toAccountId === d.accountId)) { toast('Escolha contas diferentes de origem e destino.'); return; }
+    if (d.debtId || d.goalId) {
+      normalizePlan(d);
+      if (d.debtId) {
+        const debt = S.debts.find((x) => x.id === d.debtId), s = L.debtStatus(S, debt);
+        const t0 = formCtx.mode === 'edit' ? S.txs.find((x) => x.id === formCtx.id) : null;
+        const rem = s.remaining + (t0 && t0.debtId === debt.id ? t0.amount : 0);
+        if (d.amount > rem && !(await ask(`O valor passa ${fmt(d.amount - rem)} do saldo de ${debt.name}. Salvar mesmo assim?`, { ok: 'Salvar' }))) return;
+      }
+    } else if (d.kind === 'transfer' && (!d.toAccountId || d.toAccountId === d.accountId)) { toast('Escolha contas diferentes de origem e destino.'); return; }
     if (d.kind !== 'transfer' && !d.categoryId) { toast('Escolha a categoria.'); return; }
     if (formCtx.mode === 'edit') {
       const t = S.txs.find((x) => x.id === formCtx.id);
       if (!t) return closeSheet();
       if (d.kind !== 'transfer' && d.categoryId !== t.categoryId) P.learnFrom(S.learn, [d.desc, d.party].join(' ').trim(), d.kind, d.categoryId);
-      Object.assign(t, { kind: d.kind, amount: d.amount, date: d.date, desc: d.desc.trim(), party: (d.party || '').trim(), categoryId: d.kind === 'transfer' ? null : d.categoryId, method: d.method || null, accountId: d.accountId, toAccountId: d.kind === 'transfer' ? d.toAccountId : null, updatedAt: Date.now() });
+      Object.assign(t, { kind: d.kind, amount: d.amount, date: d.date, desc: d.desc.trim(), party: (d.party || '').trim(), categoryId: d.kind === 'transfer' ? null : d.categoryId, method: d.method || null, accountId: d.accountId, toAccountId: d.kind === 'transfer' ? d.toAccountId : null, debtId: d.debtId || null, debtOp: d.debtOp || null, goalId: d.goalId || null, goalOp: d.goalOp || null, updatedAt: Date.now() });
       save(); closeSheet(); rerender(); toast('Lançamento atualizado.');
       return;
     }
@@ -798,7 +979,7 @@
     const res = commit(d);
     closeSheet();
     rerender();
-    toast(`${d.kind === 'in' ? 'Entrada' : d.kind === 'out' ? 'Saída' : 'Transferência'} salva: ${fmt(d.amount)}`, { label: 'Desfazer', fn: () => undo(res) });
+    toast(`${d.debtId ? 'Pagamento de dívida' : d.goalId ? (d.goalOp === 'resgate' ? 'Resgate' : 'Aporte') : d.kind === 'in' ? 'Entrada' : d.kind === 'out' ? 'Saída' : 'Transferência'} salvo: ${fmt(d.amount)}`, { label: 'Desfazer', fn: () => undo(res) });
   }
   async function deleteTx() {
     const t = S.txs.find((x) => x.id === formCtx.id);
@@ -820,7 +1001,7 @@
   function editTx(id) {
     const t = S.txs.find((x) => x.id === id);
     if (!t) return;
-    openForm({ kind: t.kind, amount: t.amount, date: t.date, desc: t.desc, party: t.party || '', categoryId: t.categoryId, method: t.method || '', accountId: t.accountId, toAccountId: t.toAccountId || '', installments: 1, text: t.text || '', _suggested: t.categoryId, recurringId: t.recurringId }, { mode: 'edit', id });
+    openForm({ kind: t.kind, amount: t.amount, date: t.date, desc: t.desc, party: t.party || '', categoryId: t.categoryId, method: t.method || '', accountId: t.accountId, toAccountId: t.toAccountId || '', installments: 1, text: t.text || '', _suggested: t.categoryId, recurringId: t.recurringId, debtId: t.debtId || null, debtOp: t.debtOp || null, goalId: t.goalId || null, goalOp: t.goalOp || null }, { mode: 'edit', id });
   }
 
   /* =========================================================
@@ -874,6 +1055,7 @@
     openSheet(`<h3>${isNew ? 'Nova categoria' : 'Editar categoria'} <button class="iconbtn" data-act="close" aria-label="Fechar">${I.x}</button></h3><form id="catForm">
       <label class="f"><span>Nome</span><input class="inp" name="name" required value="${esc(c.name)}"></label>
       <label class="f"><span>Tipo</span><select class="inp" name="kind" ${isNew ? '' : 'disabled'}><option value="out" ${c.kind === 'out' ? 'selected' : ''}>Despesa</option><option value="in" ${c.kind === 'in' ? 'selected' : ''}>Receita</option></select></label>
+      ${c.kind === 'out' ? `<label class="f"><span>Grupo no orçamento 50/30/20</span><select class="inp" name="group">${L.GROUPS.filter((g) => g.id !== 'save').map((g) => `<option value="${g.id}" ${L.groupOf(c) === g.id ? 'selected' : ''}>${g.name}</option>`).join('')}</select></label>` : ''}
       <label class="f"><span>Palavras que indicam esta categoria</span><textarea class="inp" name="kw" rows="3" placeholder="separe por vírgula: padaria, lanche, café">${esc((c.kw || []).join(', '))}</textarea></label>
       <div class="f"><span class="muted" style="font-size:13px">Cor</span><div class="colors" style="margin-top:6px">${palette.map((p) => `<button type="button" class="${p === c.color ? 'on' : ''}" style="background:${p}" data-color="${p}" aria-label="Cor ${p}"></button>`).join('')}</div></div>
       <div class="btns" style="margin-top:14px">${isNew || locked ? '<button type="button" class="btn" data-act="close">Cancelar</button>' : `<button type="button" class="btn danger" data-act="catDel" data-id="${esc(c.id)}">Excluir</button>`}<button class="btn primary">Salvar</button></div></form>`);
@@ -882,7 +1064,7 @@
     form.querySelector('.colors').addEventListener('click', (e) => { const b = e.target.closest('[data-color]'); if (!b) return; color = b.dataset.color; form.querySelectorAll('.colors button').forEach((x) => x.classList.toggle('on', x === b)); });
     form.addEventListener('submit', (e) => {
       e.preventDefault();
-      const data = { updatedAt: Date.now(), name: form.name.value.trim(), color, kw: form.kw.value.split(',').map((s) => P.norm(s)).filter(Boolean) };
+      const data = { updatedAt: Date.now(), ...(form.group ? { group: form.group.value } : {}), name: form.name.value.trim(), color, kw: form.kw.value.split(',').map((s) => P.norm(s)).filter(Boolean) };
       if (!data.name) return;
       if (isNew) S.categories.push({ id: uid(), kind: form.kind.value, ...data });
       else Object.assign(S.categories.find((x) => x.id === c.id), data);
@@ -916,6 +1098,85 @@
       else Object.assign(S.recurring.find((x) => x.id === r.id), data);
       save(); closeSheet(); rerender(); toast('Recorrência salva.');
     });
+  }
+  function goalForm(g) {
+    const isNew = !g;
+    g = g || { id: '', name: '', target: null, initial: 0, deadline: '', accountId: '', keywords: '' };
+    openSheet(`<h3>${isNew ? 'Nova meta' : 'Editar meta'} <button class="iconbtn" data-act="close" aria-label="Fechar">${I.x}</button></h3><form id="goalForm">
+      <label class="f"><span>Nome</span><input class="inp" name="name" required value="${esc(g.name)}" placeholder="Ex.: Viagem para o Chile, Reserva de emergência"></label>
+      <div class="grid2"><label class="f"><span>Quanto quer juntar</span><input class="inp num" name="target" inputmode="decimal" required value="${esc(moneyInput(g.target))}" placeholder="0,00"></label>
+      <label class="f"><span>Já tem guardado</span><input class="inp num" name="initial" inputmode="decimal" value="${esc(moneyInput(g.initial || 0))}" placeholder="0,00"></label></div>
+      <div class="grid2"><label class="f"><span>Prazo (opcional)</span><input class="inp" name="deadline" type="month" value="${esc(g.deadline || '')}"></label>
+      <label class="f"><span>Onde fica o dinheiro</span><select class="inp" name="accountId"><option value="">Separado (sai do saldo)</option>${cashAccounts().map((x) => `<option value="${esc(x.id)}" ${x.id === g.accountId ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></label></div>
+      <label class="f"><span>Outras palavras para reconhecer (opcional)</span><input class="inp" name="keywords" value="${esc(g.keywords || '')}" placeholder="Ex.: chile, santiago"></label>
+      <div class="muted" style="font-size:13px;margin:-4px 0 12px">Aportes: “guardei 200 para a viagem”. Resgates: “resgatei 100 da reserva”.</div>
+      <div class="btns">${isNew ? '<button type="button" class="btn" data-act="close">Cancelar</button>' : `<button type="button" class="btn danger" data-act="goalDel" data-id="${esc(g.id)}">Excluir</button>`}<button class="btn primary">Salvar</button></div></form>`);
+    const form = sheetEl.querySelector('#goalForm');
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const target = parseMoney(form.target.value);
+      if (!target) return toast('Informe quanto quer juntar.');
+      const data = { name: form.name.value.trim(), target, initial: parseMoney(form.initial.value) || 0, deadline: form.deadline.value || null, accountId: form.accountId.value || null, keywords: form.keywords.value.trim(), updatedAt: Date.now() };
+      if (isNew) S.goals.push({ id: uid(), createdAt: Date.now(), ...data }); else Object.assign(S.goals.find((x) => x.id === g.id), data);
+      save(); closeSheet(); ui.fin = 'metas'; go('relatorios'); toast('Meta salva.');
+    });
+  }
+  function debtForm(d) {
+    const isNew = !d;
+    d = d || { id: '', name: '', person: '', direction: 'devo', total: null, startDate: todayStr(), dueDate: '', installment: null, installmentDay: 10, keywords: '', notes: '' };
+    const s = isNew ? null : L.debtStatus(S, d);
+    const hist = s && s.payments.length ? `<div class="card" style="background:var(--card2);box-shadow:none;margin:0 0 12px"><h2>Histórico <small>${s.payments.length}</small></h2><div class="list">${s.payments.map((p) => `<button class="item" type="button" data-act="edit" data-id="${esc(p.id)}"><span class="main"><div class="t" style="font-weight:500">${esc(fmtDate(p.date))}</div><div class="s">${esc(accName(p.accountId || p.toAccountId))}</div></span><span class="amt num">${esc(fmt(p.amount))}</span></button>`).join('')}</div></div>` : '';
+    openSheet(`<h3>${isNew ? 'Nova dívida' : esc(d.name)} <button class="iconbtn" data-act="close" aria-label="Fechar">${I.x}</button></h3>${hist}<form id="debtForm">
+      <div class="seg" role="radiogroup">${[['devo', 'Eu devo'], ['me_devem', 'Me devem']].map(([k, l]) => `<label style="display:grid"><input type="radio" name="direction" value="${k}" ${d.direction === k ? 'checked' : ''} style="position:absolute;opacity:0"><span class="segl">${l}</span></label>`).join('')}</div>
+      <label class="f"><span>Nome da dívida</span><input class="inp" name="name" required value="${esc(d.name)}" placeholder="Ex.: Empréstimo Diego, Acordo banco"></label>
+      <div class="grid2"><label class="f"><span id="personL">${d.direction === 'me_devem' ? 'Quem deve (devedor)' : 'Para quem (credor)'}</span><input class="inp" name="person" value="${esc(d.person || '')}" placeholder="Ex.: Diego"></label>
+      <label class="f"><span>Valor total</span><input class="inp num" name="total" inputmode="decimal" required value="${esc(moneyInput(d.total))}" placeholder="0,00"></label></div>
+      <div class="grid2"><label class="f"><span>Parcela (opcional)</span><input class="inp num" name="installment" inputmode="decimal" value="${esc(moneyInput(d.installment))}" placeholder="0,00"></label>
+      <label class="f"><span>Dia da parcela</span><input class="inp" name="installmentDay" type="number" min="1" max="31" inputmode="numeric" value="${d.installmentDay || 10}"></label></div>
+      <div class="grid2"><label class="f"><span>Começou em</span><input class="inp" name="startDate" type="date" value="${esc(d.startDate || '')}"></label>
+      <label class="f"><span>Quitar até (opcional)</span><input class="inp" name="dueDate" type="date" value="${esc(d.dueDate || '')}"></label></div>
+      <label class="f"><span>Outras palavras para reconhecer (opcional)</span><input class="inp" name="keywords" value="${esc(d.keywords || '')}" placeholder="Ex.: moto, cunhado"></label>
+      ${isNew ? `<label class="f"><span>O dinheiro passou por uma conta agora?</span><select class="inp" name="originAcc"><option value="">Não registrar (dívida antiga)</option>${cashAccounts().map((x) => `<option value="${esc(x.id)}">${d.direction === 'me_devem' ? 'Saiu de' : 'Entrou em'} ${esc(x.name)}</option>`).join('')}</select></label>` : ''}
+      <div class="muted" style="font-size:13px;margin:-4px 0 12px">Os pagamentos abatem o saldo e não contam como despesa. A parcela entra na previsão dos próximos meses.</div>
+      <div class="btns">${isNew ? '<button type="button" class="btn" data-act="close">Cancelar</button>' : `<button type="button" class="btn danger" data-act="debtDel" data-id="${esc(d.id)}">Excluir</button>`}<button class="btn primary">Salvar</button></div></form>`);
+    const form = sheetEl.querySelector('#debtForm');
+    const syncSeg = () => { form.querySelectorAll('.segl').forEach((sp) => { const on = sp.previousElementSibling.checked; sp.style.cssText = `display:block;text-align:center;padding:9px 4px;border-radius:9px;font-size:14px;font-weight:600;${on ? 'background:var(--card);color:var(--ink);box-shadow:0 1px 3px rgba(0,0,0,.12)' : 'color:var(--muted)'}`; }); sheetEl.querySelector('#personL').textContent = form.direction.value === 'me_devem' ? 'Quem deve (devedor)' : 'Para quem (credor)'; };
+    form.addEventListener('change', syncSeg); syncSeg();
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const total = parseMoney(form.total.value);
+      if (!total) return toast('Informe o valor total.');
+      const data = { name: form.name.value.trim(), person: form.person.value.trim(), direction: form.direction.value, total, installment: parseMoney(form.installment.value) || null, installmentDay: Math.min(31, Math.max(1, +form.installmentDay.value || 10)), startDate: form.startDate.value || todayStr(), dueDate: form.dueDate.value || null, keywords: form.keywords.value.trim(), updatedAt: Date.now() };
+      if (isNew) {
+        const id = uid();
+        S.debts.push({ id, createdAt: Date.now(), ...data });
+        const acc = form.originAcc && form.originAcc.value;
+        if (acc) S.txs.push({ id: uid(), kind: 'transfer', amount: total, date: data.startDate, desc: data.name, party: data.person, categoryId: null, method: 'transferencia', accountId: data.direction === 'me_devem' ? acc : null, toAccountId: data.direction === 'me_devem' ? null : acc, debtId: id, debtOp: 'origem', text: '', createdAt: Date.now(), updatedAt: Date.now(), by: meKey(), byName: myName() });
+      } else Object.assign(S.debts.find((x) => x.id === d.id), data);
+      save(); closeSheet(); ui.fin = 'dividas'; go('relatorios'); toast('Dívida salva.');
+    });
+  }
+  function budgetForm() {
+    const b = { ...L.DEFAULT_BUDGET, ...(S.budget || {}) };
+    openSheet(`<h3>Ajustar orçamento <button class="iconbtn" data-act="close" aria-label="Fechar">${I.x}</button></h3><form id="budForm">
+      <p class="muted" style="margin-top:0;font-size:14px">A regra 50/30/20 divide a renda em essenciais, variáveis e investimentos ou dívidas. Ajuste se quiser outra divisão (a soma precisa dar 100).</p>
+      <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px">${L.GROUPS.map((g) => `<label class="f"><span>${g.name.split(' ')[0]} %</span><input class="inp num" name="${g.id}" type="number" min="0" max="100" inputmode="numeric" value="${b[g.id]}"></label>`).join('')}</div>
+      <label class="f"><span>Renda fixa mensal (opcional)</span><input class="inp num" name="fixedIncome" inputmode="decimal" value="${esc(moneyInput(b.fixedIncome))}" placeholder="Vazio = usar as entradas do mês"></label>
+      <div class="btns"><button type="button" class="btn" data-act="budgetReset">Voltar ao 50/30/20</button><button class="btn primary">Salvar</button></div></form>`);
+    const form = sheetEl.querySelector('#budForm');
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const v = { needs: +form.needs.value || 0, wants: +form.wants.value || 0, save: +form.save.value || 0 };
+      if (v.needs + v.wants + v.save !== 100) return toast('A soma precisa dar 100%.');
+      S.budget = { ...v, fixedIncome: parseMoney(form.fixedIncome.value) || null, updatedAt: Date.now() };
+      save(); closeSheet(); rerender(); toast('Orçamento ajustado.');
+    });
+  }
+  function planDraft(kind, id, op) {
+    const def = (cashAccounts().find((x) => x.id === S.settings.defaultAccountId) || cashAccounts()[0] || {}).id;
+    const d = { kind: 'transfer', amount: null, date: todayStr(), desc: '', party: '', categoryId: null, method: 'pix', accountId: def, toAccountId: def, installments: 1, text: '', _suggested: null, debtId: kind === 'debt' ? id : null, goalId: kind === 'goal' ? id : null, goalOp: kind === 'goal' ? op : null, debtOp: kind === 'debt' ? 'pagamento' : null };
+    if (kind === 'debt') { const debt = S.debts.find((x) => x.id === id); const s = L.debtStatus(S, debt); d.amount = debt.installment ? Math.min(debt.installment, s.remaining) : null; d.desc = debt.name; }
+    openForm(normalizePlan(d), { mode: 'new' });
   }
   function registerRecurring(id, month) {
     const r = S.recurring.find((x) => x.id === id);
@@ -1066,9 +1327,19 @@
     for (const t of S.txs) if (!t.by || t.by === 'me') { t.by = u; t.byName = t.byName || myName(); }
     for (const a of S.accounts) if (!a.owner || a.owner === 'me') a.owner = u;
   }
-  const getCol = (c) => c === 'meta' ? [{ id: 'learn', words: (S.learn || {}).words || {}, phrases: (S.learn || {}).phrases || {} }] : S[c];
+  const getCol = (c) => c === 'meta' ? [
+    { id: 'learn', words: (S.learn || {}).words || {}, phrases: (S.learn || {}).phrases || {} },
+    { id: 'budget', ...(S.budget || L.DEFAULT_BUDGET) },
+    ...(S.goals || []).map((g) => ({ ...g, id: 'goal_' + g.id })),
+    ...(S.debts || []).map((d) => ({ ...d, id: 'debt_' + d.id })),
+  ] : S[c];
   const setCol = (c, arr) => {
-    if (c === 'meta') { const l = arr.find((x) => x.id === 'learn'); S.learn = l ? { words: l.words || {}, phrases: l.phrases || {} } : {}; }
+    if (c === 'meta') {
+      const l = arr.find((x) => x.id === 'learn'); S.learn = l ? { words: l.words || {}, phrases: l.phrases || {} } : {};
+      const b = arr.find((x) => x.id === 'budget'); if (b) { const { id, ...rest } = b; S.budget = { ...L.DEFAULT_BUDGET, ...rest }; }
+      S.goals = arr.filter((x) => String(x.id).startsWith('goal_')).map((x) => ({ ...x, id: x.id.slice(5) }));
+      S.debts = arr.filter((x) => String(x.id).startsWith('debt_')).map((x) => ({ ...x, id: x.id.slice(5) }));
+    }
     else S[c] = arr;
   };
   function startSync() {
@@ -1307,6 +1578,28 @@
         } else { S.settings[k] = !S.settings[k]; save(); rerender(); }
         break;
       case 'person': ui.person = k; rerender(); break;
+      case 'finSec': ui.fin = k; rerender(); window.scrollTo(0, 0); break;
+      case 'fin': ui.fin = k; go('relatorios'); break;
+      case 'budgetCfg': budgetForm(); break;
+      case 'budgetReset': S.budget = { ...L.DEFAULT_BUDGET, updatedAt: Date.now() }; save(); closeSheet(); rerender(); break;
+      case 'goalNew': goalForm(null); break;
+      case 'goalEdit': goalForm(S.goals.find((x) => x.id === id)); break;
+      case 'goalAdd': planDraft('goal', id, 'aporte'); break;
+      case 'goalTake': planDraft('goal', id, 'resgate'); break;
+      case 'goalDel': if (await ask('Excluir esta meta? Os aportes continuam no extrato.', { ok: 'Excluir', danger: true })) { S.goals = S.goals.filter((x) => x.id !== id); save(); closeSheet(); rerender(); } break;
+      case 'debtNew': debtForm(null); break;
+      case 'debtEdit': debtForm(S.debts.find((x) => x.id === id)); break;
+      case 'debtPay': planDraft('debt', id); break;
+      case 'debtDel': if (await ask('Excluir esta dívida? Os pagamentos continuam no extrato.', { ok: 'Excluir', danger: true })) { S.debts = S.debts.filter((x) => x.id !== id); save(); closeSheet(); rerender(); } break;
+      case 'fGoalOp': readForm(); ui.draft.goalOp = k; normalizePlan(ui.draft); refreshForm(); break;
+      case 'fUnlink': {
+        readForm();
+        const base = ui.draft.text ? draftFromParse(P.parse(ui.draft.text, { today: today(), accounts: activeAccounts(), categories: S.categories, learn: S.learn, defaultAccountId: S.settings.defaultAccountId })) : blankDraft('out');
+        base.debtId = base.goalId = null; base.amount = base.amount || ui.draft.amount;
+        if (base.kind === 'transfer' && !base.toAccountId) base.kind = 'out';
+        if (base.kind !== 'transfer' && !base.categoryId) base.categoryId = (S.categories.find((c) => c.kind === base.kind) || {}).id;
+        formCtx.issues = []; openForm(base, { mode: 'new' }); break;
+      }
       case 'authIn': openAuth('in'); break;
       case 'authUp': openAuth('up'); break;
       case 'authReset': { const em = sheetEl && sheetEl.querySelector('[name=email]'); if (!em || !em.value) { toast('Digite seu e-mail primeiro.'); break; } try { await cloud.reset(em.value); toast('Enviei um e-mail para redefinir a senha.'); } catch (err) { toast(FluxoSync.errMsg(err)); } break; }
@@ -1340,7 +1633,7 @@
     if (t.dataset.set === 'defaultAccountId') { S.settings.defaultAccountId = t.value; save(); }
     if (t.id === 'restoreFile' && t.files[0]) { restore(t.files[0]); t.value = ''; }
     // campos que mudam o formulário (conta de cartão mostra parcelas, etc.)
-    if (sheetEl && sheetEl.contains(t) && ['accountId', 'method', 'date', 'installments', 'toAccountId'].includes(t.dataset.k) && ui.draft) refreshForm();
+    if (sheetEl && sheetEl.contains(t) && ['accountId', 'method', 'date', 'installments', 'toAccountId', 'debtId', 'goalId'].includes(t.dataset.k) && ui.draft) { if (t.dataset.k === 'debtId' || t.dataset.k === 'goalId') { readForm(); formCtx.issues = formCtx.issues.filter((i) => i !== 'divida' && i !== 'meta'); normalizePlan(ui.draft); } refreshForm(); }
   });
   document.addEventListener('keydown', (e) => {
     if (e.target.id === 'chatIn' && e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); const v = e.target.value; e.target.value = ''; chatSend(v); }

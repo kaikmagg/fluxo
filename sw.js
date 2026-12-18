@@ -1,6 +1,6 @@
 /* Fluxo — service worker: guarda o app no aparelho para abrir sem internet. */
-const CACHE = 'fluxo-v1.3.1';
-const FILES = ['./', './index.html', './styles.css', './parser.js', './core.js', './app.js', './sync.js', './firebase.js', './config.js', './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png', './mark.png', './mark-white.png', './geist.woff2', './geist-mono.woff2', './icon-maskable-512.png'];
+const CACHE = 'fluxo-v1.4.0';
+const FILES = ['./', './index.html', './styles.css', './parser.js', './core.js', './plans.js', './app.js', './sync.js', './firebase.js', './config.js', './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png', './mark.png', './mark-white.png', './geist.woff2', './geist-mono.woff2', './icon-maskable-512.png'];
 
 self.addEventListener('install', (e) => {
   // cache: 'reload' ignora a cópia do navegador e baixa cada arquivo de novo do site
