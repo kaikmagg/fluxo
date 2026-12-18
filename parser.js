@@ -271,8 +271,11 @@
 
   /* ---------- categoria (palavras-chave + aprendizado local) ---------- */
 
+  // chave segura para guardar na nuvem (sem pontos e barras)
+  const lkey = (text) => norm(text).replace(/[.~*/[\]`$#]/g, ' ').replace(/\s+/g, ' ').trim();
+
   function suggestCategory(text, kind, categories, learn) {
-    const t = norm(text);
+    const t = lkey(text);
     const cats = (categories || DEFAULT_CATEGORIES).filter((c) => c.kind === kind);
     if (learn) {
       // 1) frase inteira já corrigida antes
@@ -301,7 +304,7 @@
   function learnFrom(learn, text, kind, categoryId) {
     learn.phrases = learn.phrases || {};
     learn.words = learn.words || {};
-    const t = norm(text);
+    const t = lkey(text);
     if (!t) return learn;
     learn.phrases[t] = categoryId;
     for (const w of t.split(/\s+/)) {

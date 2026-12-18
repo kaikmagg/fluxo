@@ -362,8 +362,24 @@
     const n = norm(question).replace(/[?!.]/g, ' ').replace(/\s+/g, ' ').trim();
     const t = ymd(today);
     const per = questionPeriod(n, today);
+    // quem lançou (quando a casa tem mais de uma pessoa)
+    const people = st.members || [];
+    const meId = (st.settings && st.settings.uid) || 'me';
+    const pk = (x) => (!x.by || x.by === 'me' ? meId : x.by);
+    let person = people.length > 1 ? people.find((pp) => pp.name && pp.uid !== meId && P.hasWord(n, norm(pp.name.split(' ')[0]))) : null;
+    if (!person && people.length > 1 && /\b(eu|meus|minhas|minha)\b/.test(n) && !/\bminha (maior|menor)\b/.test(n)) person = people.find((pp) => pp.uid === meId);
+    const R = (f, t2, td) => realized(st, f, t2, td).filter((x) => !person || pk(x) === person.uid);
+    const subj = person ? (person.uid === meId ? 'Você' : person.name) : people.length > 1 ? 'Vocês' : 'Você';
+    const plural = subj === 'Vocês';
     const has = (re) => re.test(n);
     if (!st.txs.length && !has(/ajuda|o que voce/)) return { text: 'Ainda não há nenhum lançamento registrado, então não tenho dados para responder. Registre algo como “gastei 45 na padaria” e pergunte de novo.' };
+
+    // resumo por pessoa
+    if (people.length > 1 && has(/cada um|por pessoa|quem (gastou|recebeu|lancou)/)) {
+      const p = per || questionPeriod('este mes', today);
+      const txs = realized(st, p.from, p.to, today);
+      return { text: `${cap(p.label)}, por quem lançou:`, rows: people.map((pp) => { const tt = totals(txs.filter((x) => pk(x) === pp.uid)); return { label: pp.uid === meId ? pp.name + ' (você)' : pp.name, value: '−' + fmt(tt.out), note: 'recebeu ' + fmt(tt.in) }; }) };
+    }
 
     // comparação entre meses
     if (has(/compar|diferenca|versus|\bvs\b/)) {
@@ -373,7 +389,7 @@
       const range = (k) => { const [y, m] = k.split('-').map(Number); return { from: ymd(new Date(y, m - 1, 1)), to: ymd(new Date(y, m, 0)) }; };
       const kind = has(/receb|receita|ganh|entrad/) ? 'in' : 'out';
       const ra = range(a), rb = range(b);
-      const ta = realized(st, ra.from, ra.to, today), tb = realized(st, rb.from, rb.to, today);
+      const ta = R(ra.from, ra.to, today), tb = R(rb.from, rb.to, today);
       const sa = totals(ta)[kind], sb = totals(tb)[kind];
       if (!sa && !sb) return { text: `Não há ${kind === 'out' ? 'gastos' : 'receitas'} registrados em ${monthLabel(a)} nem em ${monthLabel(b)}.` };
       const ca = new Map(byCategory(st, ta, kind).map((c) => [c.name, c.value]));
@@ -433,7 +449,7 @@
     // quanto sobrou / resultado
     if (has(/sobrou|sobra|resultado|lucro|prejuizo|fechei|balanco/)) {
       const p = per || { ...questionPeriod('este mes', today) };
-      const tt = totals(realized(st, p.from, p.to, today));
+      const tt = totals(R(p.from, p.to, today));
       if (!tt.in && !tt.out) return { text: `Não há entradas nem saídas registradas ${p.label}.` };
       return { text: `${cap(p.label)} entraram ${fmt(tt.in)} e saíram ${fmt(tt.out)}. ${tt.net >= 0 ? 'Sobraram ' + fmt(tt.net) : 'Faltaram ' + fmt(-tt.net)}.` };
     }
@@ -442,16 +458,16 @@
     if (has(/maior|mais car|mais alt/)) {
       const kind = has(/receita|entrada|recebi|recebimento|ganho/) ? 'in' : 'out';
       const p = per || { ...questionPeriod('este mes', today) };
-      const list = realized(st, p.from, p.to, today).filter((x) => x.kind === kind).sort((a, b) => b.amount - a.amount);
+      const list = R(p.from, p.to, today).filter((x) => x.kind === kind).sort((a, b) => b.amount - a.amount);
       if (!list.length) return { text: `Não há ${kind === 'out' ? 'despesas' : 'receitas'} registradas ${p.label}.` };
       const x = list[0];
-      return { text: `Sua maior ${kind === 'out' ? 'despesa' : 'receita'} ${p.label} foi ${x.desc}${x.party && x.party !== x.desc ? ' (' + x.party + ')' : ''}: ${fmt(x.amount)}, em ${fmtDate(x.date)}, na categoria ${catName(st, x.categoryId)}.`, rows: list.slice(1, 5).map((y) => ({ label: `${fmtDate(y.date)} · ${y.desc}`, value: fmt(y.amount) })) };
+      return { text: `${person && person.uid !== meId ? 'A maior ' + (kind === 'out' ? 'despesa' : 'receita') + ' de ' + person.name : (plural ? 'A maior ' : 'Sua maior ') + (kind === 'out' ? 'despesa' : 'receita')} ${p.label} foi ${x.desc}${x.party && x.party !== x.desc ? ' (' + x.party + ')' : ''}: ${fmt(x.amount)}, em ${fmtDate(x.date)}, na categoria ${catName(st, x.categoryId)}.`, rows: list.slice(1, 5).map((y) => ({ label: `${fmtDate(y.date)} · ${y.desc}`, value: fmt(y.amount) })) };
     }
 
     // onde mais gastei / categorias
     if (has(/onde|categoria|com o que|em que/)) {
       const p = per || { ...questionPeriod('este mes', today) };
-      const cats = byCategory(st, realized(st, p.from, p.to, today), 'out');
+      const cats = byCategory(st, R(p.from, p.to, today), 'out');
       if (!cats.length) return { text: `Não há gastos registrados ${p.label}.` };
       const tot = cats.reduce((s, c) => s + c.value, 0);
       return { text: `${cap(p.label)} você gastou ${fmt(tot)}. Onde mais foi dinheiro:`, rows: cats.slice(0, 6).map((c) => ({ label: c.name, value: fmt(c.value), note: Math.round((c.value / tot) * 100) + '%' })) };
@@ -462,14 +478,15 @@
     const isOut = has(/gast|pagu|despesa|compr|sai/);
     if (isIn || isOut) {
       const kind = isIn && !has(/gast|despesa/) ? 'in' : 'out';
-      const target = extractTarget(n);
+      let target = extractTarget(n);
+      if (person) target = target.split(' ').filter((w) => w !== norm(person.name.split(' ')[0])).join(' ');
       // por padrão: mês atual; para clientes/pessoas, todo o histórico
       const isPerson = /\bcliente|\bdo [a-z]+$|\bda [a-z]+$/.test(n) || (kind === 'in' && target && !st.categories.some((c) => norm(c.name) === target));
       const p = per || (isPerson ? { from: '0000-01-01', to: t, label: 'desde o início dos registros' } : { ...questionPeriod('este mes', today) });
-      const txs = realized(st, p.from, p.to, today);
+      const txs = R(p.from, p.to, today);
       const tg = resolveTarget(st, target, kind, st.txs);
       const list = txs.filter((x) => x.kind === kind && (tg.all || (tg.categoryId ? x.categoryId === tg.categoryId : tg.match(x))));
-      const verb = kind === 'out' ? 'gastou' : 'recebeu';
+      const verb = plural ? (kind === 'out' ? 'gastaram' : 'receberam') : (kind === 'out' ? 'gastou' : 'recebeu');
       const what = tg.all ? "" : (tg.categoryId ? ` com ${tg.label}` : (kind === "in" ? ` de ${tg.label}` : ` com ${tg.label}`));
       if (!list.length) {
         return { text: `Não encontrei ${kind === 'out' ? 'gastos' : 'entradas'}${tg.all ? '' : (tg.categoryId ? ' na categoria ' + tg.label : ' com ' + tg.label)} ${p.label}.${tg.none ? ' Confira se o nome está escrito como nos lançamentos.' : ''}` };
@@ -477,7 +494,7 @@
       const sum = list.reduce((s, x) => s + x.amount, 0);
       const extra = tg.inferred ? ` (considerei a categoria ${tg.label})` : '';
       return {
-        text: `Você ${verb} ${fmt(sum)}${what} ${p.label}, em ${list.length} lançamento${list.length > 1 ? 's' : ''}${extra}.`,
+        text: `${subj} ${verb} ${fmt(sum)}${what} ${p.label}, em ${list.length} lançamento${list.length > 1 ? 's' : ''}${extra}.`,
         rows: list.sort((a, b) => b.date.localeCompare(a.date)).slice(0, 6).map((x) => ({ label: `${fmtDate(x.date)} · ${x.desc}`, value: fmt(x.amount) })),
       };
     }

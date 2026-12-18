@@ -11,7 +11,7 @@
   const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
   const today = () => { const d = new Date(); d.setHours(12, 0, 0, 0); return d; };
   const todayStr = () => P.ymd(today());
-  const VERSION = '1.0.1';
+  const VERSION = '1.1.0';
   const IOS_APP = window.navigator.standalone === true;
 
   /* =========================================================
@@ -62,13 +62,13 @@
 
   const newState = () => ({
     version: 1,
-    settings: { name: '', autoSave: false, quickStart: true, defaultAccountId: 'cc', lock: false, credId: null, pinHash: null, lastBackup: null, created: todayStr() },
+    settings: { name: '', autoSave: false, quickStart: true, autoSendDictation: true, defaultAccountId: 'cc', lock: false, credId: null, pinHash: null, lastBackup: null, created: todayStr(), uid: null, email: '', hid: null },
     accounts: [
       { id: 'carteira', name: 'Carteira', type: 'dinheiro', institution: '', initialBalance: 0 },
       { id: 'cc', name: 'Conta corrente', type: 'corrente', institution: '', initialBalance: 0 },
     ],
     categories: P.DEFAULT_CATEGORIES.map((c) => ({ ...c, kw: [...c.kw] })),
-    txs: [], recurring: [], learn: {}, chat: [],
+    txs: [], recurring: [], learn: {}, chat: [], members: [], sync: { hid: null, shadow: {} },
   });
   // Garante que dados antigos ou restaurados tenham todos os campos
   function migrate(s) {
@@ -78,19 +78,23 @@
     for (const k of ['accounts', 'categories', 'txs', 'recurring', 'chat']) if (!Array.isArray(s[k])) s[k] = base[k];
     if (!s.categories.length) s.categories = base.categories;
     s.learn = s.learn || {};
+    s.members = Array.isArray(s.members) ? s.members : [];
+    s.sync = s.sync && typeof s.sync === 'object' ? s.sync : { hid: null, shadow: {} };
+    s.sync.shadow = s.sync.shadow || {};
+    for (const a of s.accounts) if (!a.owner) a.owner = s.settings.uid || 'me';
     s.version = 1;
     return s;
   }
 
   let S = null;
   let saveTimer = null;
-  const save = () => { clearTimeout(saveTimer); saveTimer = setTimeout(flush, 80); };
+  const save = () => { clearTimeout(saveTimer); saveTimer = setTimeout(flush, 80); if (engine && engine.running) engine.pushSoon(); };
   const flush = () => { clearTimeout(saveTimer); if (S) return DB.set('state', S).catch((e) => toast('Erro ao salvar: ' + e.message)); };
 
   /* =========================================================
    * Estado da interface
    * ======================================================= */
-  const ui = { view: 'inicio', period: 'mes', custom: null, filter: 'todos', search: '', limit: 120, rep: { unit: 'mes', offset: 0 }, draft: null };
+  const ui = { view: 'inicio', period: 'mes', custom: null, filter: 'todos', person: 'todos', search: '', limit: 120, rep: { unit: 'mes', offset: 0 }, draft: null };
   const VIEWS_OK = ['inicio', 'extrato', 'relatorios', 'assistente', 'mais'];
 
   /* =========================================================
@@ -240,10 +244,11 @@
       ? `${esc(accName(t.accountId))} → ${esc(accName(t.toAccountId))}`
       : [cat ? cat.name : 'Sem categoria', accName(t.accountId), C.METHOD_LABEL[t.method]].filter(Boolean).map(esc).join(' · ');
     const sign = t.kind === 'in' ? '+' : t.kind === 'out' ? '−' : '';
+    const who = multi() ? `<b style="font-weight:600">${esc(personName(personKey(t)).split(' ')[0])}</b> · ` : '';
     const tags = (t.installment ? ` <span class="tag">${t.installment.n}/${t.installment.total}</span>` : '') + (future ? ' <span class="tag warn">previsto</span>' : '');
     return `<button class="item" data-act="edit" data-id="${esc(t.id)}">
       <span class="dot" style="background:${esc(color)}">${t.kind === 'transfer' ? '⇄' : esc(initials(cat ? cat.name : t.desc))}</span>
-      <span class="main"><div class="t">${esc(t.desc || (cat && cat.name) || '—')}${tags}</div><div class="s">${t.party && t.party !== t.desc ? esc(t.party) + ' · ' : ''}${sub}</div></span>
+      <span class="main"><div class="t">${esc(t.desc || (cat && cat.name) || '—')}${tags}</div><div class="s">${who}${t.party && t.party !== t.desc ? esc(t.party) + ' · ' : ''}${sub}</div></span>
       <span class="amt num ${t.kind === 'in' ? 'in' : t.kind === 'out' ? 'out' : 'tr'}">${sign}${esc(fmt(t.amount))}</span>
     </button>`;
   }
@@ -351,7 +356,8 @@
       if (fut.length) h += `<section class="card"><h2>Parcelas futuras no cartão</h2><div class="list">${fut.sort((a, b) => a.date.localeCompare(b.date)).map(txRow).join('')}</div></section>`;
       return h;
     }
-    let list = S.txs.filter((x) => (f === 'todos' || x.kind === f));
+    if (multi()) h += `<div class="chips" style="margin-top:-6px">${[['todos', 'Todos'], ...S.members.map((m) => [m.uid, m.uid === meKey() ? 'Eu' : m.name.split(' ')[0]])].map(([k, l]) => `<button class="chip ${ui.person === k ? 'on' : ''}" data-act="person" data-k="${esc(k)}">${esc(l)}</button>`).join('')}</div>`;
+    let list = S.txs.filter((x) => (f === 'todos' || x.kind === f) && (ui.person === 'todos' || !multi() || personKey(x) === ui.person));
     if (q) list = list.filter((x) => P.norm([x.desc, x.party, x.text, C.catName(S, x.categoryId), accName(x.accountId), fmt(x.amount)].join(' ')).includes(q));
     list.sort((a, b) => b.date.localeCompare(a.date) || (b.createdAt || 0) - (a.createdAt || 0));
     if (!list.length) return h + `<div class="empty">${q ? 'Nada encontrado para essa busca.' : 'Nenhum lançamento ainda. Toque em + para registrar.'}</div>`;
@@ -400,6 +406,10 @@
       h += `<section class="card"><h2>Principais categorias de gasto</h2><div class="bars">${r.categories.slice(0, 8).map((c) => `<div class="row"><div class="l"><span>${esc(c.name)}</span><span class="num"><b>${esc(fmt(c.value))}</b> <span class="muted">${Math.round((c.value / r.out) * 100)}%</span></span></div><div class="track"><div class="fill" style="width:${((c.value / top) * 100).toFixed(1)}%;background:${esc(c.color)}"></div></div></div>`).join('')}</div></section>`;
     }
     if (r.biggest.length) h += `<section class="card"><h2>Maiores despesas</h2><div class="list">${r.biggest.map(txRow).join('')}</div></section>`;
+    if (multi() && r.count) {
+      const per = S.members.map((m) => ({ m, ...C.totals(r.txs.filter((x) => personKey(x) === m.uid)) }));
+      h += `<section class="card"><h2>Por pessoa <small>quem lançou</small></h2><div class="list">${per.map((p) => `<div class="item"><span class="dot" style="background:var(--tr)">${esc(initials(p.m.name))}</span><span class="main"><div class="t">${esc(p.m.uid === meKey() ? p.m.name + ' (você)' : p.m.name)}</div><div class="s">recebeu ${esc(fmt(p.in))}</div></span><span class="amt num out">−${esc(fmt(p.out))}<small>${r.out ? Math.round((p.out / r.out) * 100) : 0}% dos gastos</small></span></div>`).join('')}</div></section>`;
+    }
     if (r.incomeCats.length) {
       h += `<section class="card"><h2>Principais fontes de receita</h2><div class="list">${r.sources.slice(0, 6).map((s) => `<div class="item"><span class="main"><div class="t">${esc(s.name)}</div></span><span class="amt num in">${esc(fmt(s.value))}</span></div>`).join('')}</div>
         <div class="muted" style="font-size:13px;margin-top:8px">Por categoria: ${r.incomeCats.map((c) => `${esc(c.name)} ${esc(fmt(c.value))}`).join(' · ')}</div></section>`;
@@ -463,12 +473,13 @@
   function viewMais() {
     const t = today();
     let h = `<header class="top"><div><div class="sub">Fluxo ${VERSION}</div><h1>Ajustes</h1></div><button class="iconbtn" data-go="inicio" aria-label="Voltar">${I.x}</button></header>`;
+    h += cloudSection();
     // contas
     h += `<section class="card"><h2>Contas e cartões <small><button class="mini" data-act="accNew">Adicionar</button></small></h2><div class="list">`;
     for (const a of S.accounts) {
       const isCard = a.type === 'credito';
       const val = isCard ? C.cardFaturas(S, a, t).debt : C.accountBalance(S, a, todayStr());
-      h += `<button class="item" data-act="accEdit" data-id="${esc(a.id)}"><span class="dot" style="background:${isCard ? 'var(--tr)' : '#495057'}">${esc(initials(a.name))}</span><span class="main"><div class="t">${esc(a.name)}${a.archived ? ' <span class="tag">arquivada</span>' : ''}${a.id === S.settings.defaultAccountId ? ' <span class="tag">padrão</span>' : ''}</div><div class="s">${esc(TYPE_LABEL[a.type] || a.type)}${a.institution ? ' · ' + esc(a.institution) : ''}${isCard ? ` · fecha dia ${a.closingDay} · vence dia ${a.dueDay}` : ''}</div></span><span class="amt num ${isCard && val ? 'out' : val < 0 ? 'out' : ''}">${isCard ? (val ? '−' + esc(fmt(val)) : esc(fmt(0))) + '<small>a pagar</small>' : esc(fmt(val))}</span></button>`;
+      h += `<button class="item" data-act="accEdit" data-id="${esc(a.id)}"><span class="dot" style="background:${isCard ? 'var(--tr)' : '#495057'}">${esc(initials(a.name))}</span><span class="main"><div class="t">${esc(a.name)}${a.archived ? ' <span class="tag">arquivada</span>' : ''}${a.id === S.settings.defaultAccountId ? ' <span class="tag">padrão</span>' : ''}</div><div class="s">${esc(TYPE_LABEL[a.type] || a.type)}${a.institution ? ' · ' + esc(a.institution) : ''}${multi() || a.owner === 'casa' ? ' · ' + esc(ownerLabel(a.owner)) : ''}${isCard ? ` · fecha dia ${a.closingDay} · vence dia ${a.dueDay}` : ''}</div></span><span class="amt num ${isCard && val ? 'out' : val < 0 ? 'out' : ''}">${isCard ? (val ? '−' + esc(fmt(val)) : esc(fmt(0))) + '<small>a pagar</small>' : esc(fmt(val))}</span></button>`;
     }
     h += `</div></section>`;
     // recorrentes
@@ -491,6 +502,7 @@
       <label class="f"><span>Conta padrão para lançamentos</span><select class="inp" data-set="defaultAccountId">${activeAccounts().filter((a) => a.type !== 'credito').map((a) => `<option value="${esc(a.id)}" ${a.id === S.settings.defaultAccountId ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label>
       ${tog('autoSave', 'Lançamento automático', 'Salva direto quando a frase é clara; pede confirmação quando há dúvida')}
       ${tog('quickStart', 'Abrir já no lançamento', 'Ao tocar no ícone, o app abre pronto para escrever ou falar')}
+      ${tog('autoSendDictation', 'Enviar sozinho depois de ditar', 'Quando você para de falar no ditado do teclado, a frase é interpretada sem tocar em ➜')}
     </section>`;
     // segurança
     h += `<section class="card"><h2>Segurança</h2>${tog('lock', 'Bloquear com Face ID', 'Pede Face ID (ou código) ao abrir e ao voltar ao app')}
@@ -518,6 +530,8 @@
     const y = window.scrollY;
     app.innerHTML = VIEWS[ui.view]();
     document.querySelectorAll('nav.tabs [data-go]').forEach((b) => b.classList.toggle('on', b.dataset.go === ui.view));
+    const ci = document.getElementById('chatIn');
+    if (ci) armDictation(ci, (v) => { ci.value = ''; chatSend(v); }, (m) => toast(m));
     return y;
   }
   function go(v, keepScroll) {
@@ -545,7 +559,10 @@
       <div class="btns" style="margin-top:16px"><button class="btn" data-act="new" data-k="in"><span class="in">${I.plus}</span>Entrada</button><button class="btn" data-act="new" data-k="out"><span class="out">${I.minus}</span>Saída</button><button class="btn" data-act="new" data-k="transfer"><span class="tr">${I.swap}</span>Transf.</button></div>`);
     const ta = sheetEl.querySelector('#qIn');
     ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submitPhrase(ta.value); } });
-    if (autoVoice) startQuickVoice(); else setTimeout(() => ta.focus(), 260);
+    armDictation(ta, (v) => submitPhrase(v), (m) => setQuickHint(m));
+    if (autoVoice) startQuickVoice();
+    else if (IOS_APP) setQuickHint('Toque no microfone laranja para ditar, ou escreva a frase.');
+    else setTimeout(() => ta.focus(), 260);
   }
 
   let stopVoice = null;
@@ -572,12 +589,39 @@
     btn && btn.classList.add('live');
     return true;
   }
-  function keyboardDictationHint(input) {
-    input.focus();
+  function setQuickHint(msg) {
     const hint = sheetEl && sheetEl.querySelector('#qHint');
-    const msg = 'Toque no microfone do teclado (canto inferior direito), fale a frase e depois toque em ➜.';
-    if (hint && sheetEl.contains(input)) { hint.textContent = msg; hint.style.color = 'var(--ink)'; hint.style.fontWeight = '600'; }
-    else toast(msg);
+    if (hint) { hint.textContent = msg; hint.style.color = 'var(--ink)'; hint.style.fontWeight = '600'; }
+  }
+  // Abre o teclado (precisa ser no toque) e orienta o ditado
+  function keyboardDictationHint(input) {
+    input.dataset.listen = '1';
+    input.focus();
+    const msg = S.settings.autoSendDictation
+      ? 'Toque no microfone do teclado (canto inferior direito) e fale. Quando você parar, eu interpreto sozinho.'
+      : 'Toque no microfone do teclado (canto inferior direito), fale e depois toque em ➜.';
+    if (sheetEl && sheetEl.contains(input)) setQuickHint(msg); else toast(msg);
+  }
+  // Percebe texto vindo do ditado (palavras inteiras de uma vez) e envia após uma pausa
+  function armDictation(ta, send, hint) {
+    if (ta.dataset.armed) return;
+    ta.dataset.armed = '1';
+    let dictated = false, timer = null, lastLen = ta.value.length;
+    const cancel = (msg) => { if (timer) { clearTimeout(timer); timer = null; if (msg) hint(msg); } };
+    ta.addEventListener('input', (e) => {
+      const it = e.inputType || '', delta = ta.value.length - lastLen;
+      lastLen = ta.value.length;
+      cancel();
+      if (it === 'insertFromPaste' || it.startsWith('delete')) { dictated = false; return; }
+      if (it === 'insertFromDictation' || it === 'insertReplacementText' || delta >= 2) dictated = true;
+      else if (it === 'insertText' && delta === 1) dictated = false; // digitando letra por letra
+      // só envia sozinho se a pessoa tocou no microfone do app (evita enviar ao usar sugestões do teclado)
+      if (dictated && ta.dataset.listen === '1' && S.settings.autoSendDictation && ta.value.trim()) {
+        hint('Entendendo… (toque no texto para corrigir antes)');
+        timer = setTimeout(() => { timer = null; if (!document.body.contains(ta) || !ta.value.trim()) return; dictated = false; ta.dataset.listen = ''; const v = ta.value; ta.blur(); lastLen = 0; send(v); }, 2200);
+      }
+    });
+    ta.addEventListener('pointerdown', () => { if (timer) { dictated = false; cancel('Envio automático cancelado. Toque em ➜ quando terminar.'); } });
   }
   function startQuickVoice() {
     const ta = sheetEl && sheetEl.querySelector('#qIn');
@@ -695,7 +739,7 @@
   // Grava o rascunho; retorna os ids criados (para desfazer)
   function commit(d) {
     const now = Date.now();
-    const base = { kind: d.kind, desc: (d.desc || '').trim(), party: (d.party || '').trim(), categoryId: d.kind === 'transfer' ? null : d.categoryId, method: d.method || null, accountId: d.accountId, toAccountId: d.kind === 'transfer' ? d.toAccountId : null, text: d.text || '', createdAt: now };
+    const base = { kind: d.kind, desc: (d.desc || '').trim(), party: (d.party || '').trim(), categoryId: d.kind === 'transfer' ? null : d.categoryId, method: d.method || null, accountId: d.accountId, toAccountId: d.kind === 'transfer' ? d.toAccountId : null, text: d.text || '', createdAt: now, updatedAt: now, by: meKey(), byName: myName() };
     if (!base.desc) base.desc = d.kind === 'transfer' ? `${accName(d.accountId)} → ${accName(d.toAccountId)}` : C.catName(S, d.categoryId);
     const ids = [];
     // aprendizado: só quando você corrige a sugestão
@@ -791,6 +835,7 @@
       <div class="grid2"><label class="f"><span>Tipo</span><select class="inp" name="type">${Object.entries(TYPE_LABEL).map(([k, l]) => `<option value="${k}" ${k === a.type ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
       <label class="f"><span>Instituição</span><input class="inp" name="institution" value="${esc(a.institution || '')}" placeholder="Opcional"></label></div>
       <label class="f"><span id="ibl">${isCard ? 'Fatura em aberto hoje (opcional)' : 'Saldo antes de começar a usar o Fluxo'}</span><input class="inp num" name="initialBalance" inputmode="decimal" value="${esc(moneyInput(Math.abs(a.initialBalance || 0)))}" placeholder="0,00"></label>
+      <label class="f"><span>De quem é</span><select class="inp" name="owner">${ownerOptions(a.owner || meKey())}</select></label>
       <div class="grid2 cardOnly" ${isCard ? '' : 'hidden'}><label class="f"><span>Dia do fechamento</span><input class="inp" name="closingDay" type="number" min="1" max="31" inputmode="numeric" value="${a.closingDay || 1}"></label>
       <label class="f"><span>Dia do vencimento</span><input class="inp" name="dueDay" type="number" min="1" max="31" inputmode="numeric" value="${a.dueDay || 10}"></label></div>
       <div class="muted" style="font-size:13px;margin:-4px 0 12px">Cartão de débito: use a própria conta corrente e escolha “Cartão de débito” como forma de pagamento.</div>
@@ -807,7 +852,7 @@
       if (!name) return toast('Dê um nome à conta.');
       const type = form.type.value;
       const ib = parseMoney(form.initialBalance.value) || 0;
-      const data = { name, type, institution: form.institution.value.trim(), initialBalance: type === 'credito' ? -ib : ib, closingDay: Math.min(31, Math.max(1, +form.closingDay.value || 1)), dueDay: Math.min(31, Math.max(1, +form.dueDay.value || 10)) };
+      const data = { updatedAt: Date.now(), owner: form.owner.value, name, type, institution: form.institution.value.trim(), initialBalance: type === 'credito' ? -ib : ib, closingDay: Math.min(31, Math.max(1, +form.closingDay.value || 1)), dueDay: Math.min(31, Math.max(1, +form.dueDay.value || 10)) };
       if (isNew) S.accounts.push({ id: uid(), ...data });
       else Object.assign(S.accounts.find((x) => x.id === a.id), data);
       save(); closeSheet(); rerender(); toast('Conta salva.');
@@ -829,7 +874,7 @@
     form.querySelector('.colors').addEventListener('click', (e) => { const b = e.target.closest('[data-color]'); if (!b) return; color = b.dataset.color; form.querySelectorAll('.colors button').forEach((x) => x.classList.toggle('on', x === b)); });
     form.addEventListener('submit', (e) => {
       e.preventDefault();
-      const data = { name: form.name.value.trim(), color, kw: form.kw.value.split(',').map((s) => P.norm(s)).filter(Boolean) };
+      const data = { updatedAt: Date.now(), name: form.name.value.trim(), color, kw: form.kw.value.split(',').map((s) => P.norm(s)).filter(Boolean) };
       if (!data.name) return;
       if (isNew) S.categories.push({ id: uid(), kind: form.kind.value, ...data });
       else Object.assign(S.categories.find((x) => x.id === c.id), data);
@@ -858,7 +903,7 @@
       e.preventDefault();
       const amount = parseMoney(form.amount.value);
       if (!amount) return toast('Informe o valor.');
-      const data = { kind: form.kind.value, desc: form.desc.value.trim(), amount, day: Math.min(31, Math.max(1, +form.day.value || 1)), categoryId: form.categoryId.value, accountId: form.accountId.value, method: form.method.value, start: form.start.value || todayStr().slice(0, 7), end: form.end.value || null };
+      const data = { updatedAt: Date.now(), kind: form.kind.value, desc: form.desc.value.trim(), amount, day: Math.min(31, Math.max(1, +form.day.value || 1)), categoryId: form.categoryId.value, accountId: form.accountId.value, method: form.method.value, start: form.start.value || todayStr().slice(0, 7), end: form.end.value || null };
       if (isNew) S.recurring.push({ id: uid(), party: '', active: true, ...data });
       else Object.assign(S.recurring.find((x) => x.id === r.id), data);
       save(); closeSheet(); rerender(); toast('Recorrência salva.');
@@ -902,9 +947,13 @@
       const data = j && j.app === 'fluxo' ? j.data : null;
       if (!data || !Array.isArray(data.txs)) throw new Error('arquivo não é um backup do Fluxo');
       if (!(await ask(`Restaurar ${data.txs.length} lançamentos de ${j.exportedAt ? fmtDate(j.exportedAt.slice(0, 10)) : 'um backup'}? Os dados atuais serão substituídos.`, { ok: 'Restaurar', danger: true }))) return;
-      const keepLock = { lock: S.settings.lock, credId: S.settings.credId, pinHash: S.settings.pinHash };
+      if (engine && engine.running && !(await ask('Você está sincronizando com a casa: a restauração também substitui os dados no outro celular. Continuar?', { ok: 'Substituir', danger: true }))) return;
+      const keepLock = { lock: S.settings.lock, credId: S.settings.credId, pinHash: S.settings.pinHash, uid: S.settings.uid, email: S.settings.email, hid: S.settings.hid };
+      const keepSync = S.sync, keepMembers = S.members;
       S = migrate(data);
       Object.assign(S.settings, keepLock);
+      S.sync = keepSync; S.members = keepMembers;
+      if (engine && engine.running) { stopSync(); startSync(); save(); }
       await flush(); go('inicio'); toast('Dados restaurados.');
     } catch (e) { toast('Não foi possível restaurar: ' + e.message); }
   }
@@ -968,6 +1017,214 @@
       if (S.settings.pinHash && (await sha(e.target.pin.value)) === S.settings.pinHash) unlock();
       else { e.target.pin.value = ''; toast('Código incorreto.'); }
     });
+  }
+
+
+  /* =========================================================
+   * Nuvem e família (sincronização com Firebase)
+   * ======================================================= */
+  const CFG = window.FLUXO_FIREBASE && window.FLUXO_FIREBASE.apiKey ? window.FLUXO_FIREBASE : null;
+  let cloud = null, engine = null, cloudUser = null, cloudStatus = CFG ? 'carregando' : 'desligado', cloudErr = '', unsubHouse = null;
+  const STATUS_LABEL = { carregando: 'carregando…', conectando: 'conectando…', sincronizado: 'sincronizado', enviando: 'enviando…', offline: 'sem internet · salvo no iPhone', erro: 'com erro', semcasa: 'sem casa', saiu: 'desconectado', desligado: 'desligado' };
+
+  function loadFirebase() {
+    return new Promise((res, rej) => {
+      if (window.FB) return res();
+      const s = document.createElement('script');
+      s.src = 'firebase.js'; s.onload = () => res(); s.onerror = () => rej(new Error('não foi possível carregar o firebase.js'));
+      document.head.appendChild(s);
+    });
+  }
+  async function initCloud() {
+    if (!CFG) return;
+    try { await loadFirebase(); cloud = (window.__FluxoCloudFactory || FluxoSync.Cloud)(window.FB, CFG); }
+    catch (e) { cloudStatus = 'erro'; cloudErr = FluxoSync.errMsg(e); refreshCloudUI(); return; }
+    cloud.onAuth(async (user) => {
+      cloudUser = user;
+      if (!user) { stopSync(); cloudStatus = 'saiu'; refreshCloudUI(); return; }
+      S.settings.uid = user.uid; S.settings.email = user.email || '';
+      if (!S.settings.name && user.displayName) S.settings.name = user.displayName;
+      if (!S.settings.hid) {
+        try { const u = await cloud.userDoc(); if (u && u.householdId) { S.settings.hid = u.householdId; if (!S.settings.name && u.name) S.settings.name = u.name; } } catch (e) { /* sem internet */ }
+      }
+      adoptIdentity(); save();
+      if (S.settings.hid) startSync(); else { cloudStatus = 'semcasa'; refreshCloudUI(); }
+    });
+  }
+  // Troca o "eu" provisório pelo id da conta
+  function adoptIdentity() {
+    const u = S.settings.uid;
+    if (!u) return;
+    for (const t of S.txs) if (!t.by || t.by === 'me') { t.by = u; t.byName = t.byName || myName(); }
+    for (const a of S.accounts) if (!a.owner || a.owner === 'me') a.owner = u;
+  }
+  const getCol = (c) => c === 'meta' ? [{ id: 'learn', words: (S.learn || {}).words || {}, phrases: (S.learn || {}).phrases || {} }] : S[c];
+  const setCol = (c, arr) => {
+    if (c === 'meta') { const l = arr.find((x) => x.id === 'learn'); S.learn = l ? { words: l.words || {}, phrases: l.phrases || {} } : {}; }
+    else S[c] = arr;
+  };
+  function startSync() {
+    if (!cloud || !S.settings.hid || (engine && engine.running)) return;
+    if (!S.sync || S.sync.hid !== S.settings.hid) S.sync = { hid: S.settings.hid, shadow: {} };
+    engine = cloud.engine(S.settings.hid, {
+      getCol, setCol, shadow: S.sync.shadow,
+      onChange: () => { clearTimeout(saveTimer); saveTimer = setTimeout(flush, 80); scheduleRerender(); },
+      onStatus: (s, e) => { cloudStatus = s; cloudErr = e ? FluxoSync.errMsg(e) : ''; refreshCloudUI(); },
+    });
+    engine.start();
+    unsubHouse = cloud.listenHousehold(S.settings.hid, (h) => {
+      if (!h) return;
+      S.members = (h.members || []).map((u) => ({ uid: u, name: (h.names || {})[u] || 'Sem nome' }));
+      clearTimeout(saveTimer); saveTimer = setTimeout(flush, 80);
+      scheduleRerender();
+    }, (e) => { cloudStatus = 'erro'; cloudErr = FluxoSync.errMsg(e); refreshCloudUI(); });
+  }
+  function stopSync() {
+    if (engine) engine.stop();
+    engine = null;
+    if (unsubHouse) { try { unsubHouse(); } catch (e) { /* já parado */ } }
+    unsubHouse = null;
+  }
+  // Redesenha sem atrapalhar quem está digitando
+  let rrT;
+  function scheduleRerender() {
+    clearTimeout(rrT);
+    rrT = setTimeout(() => {
+      const a = document.activeElement;
+      if (a && app.contains(a) && /INPUT|TEXTAREA|SELECT/.test(a.tagName)) return scheduleRerender();
+      rerender();
+    }, 250);
+  }
+  function refreshCloudUI() { if (ui.view === 'mais') scheduleRerender(); }
+
+  const meKey = () => S.settings.uid || 'me';
+  const myName = () => S.settings.name || 'Eu';
+  const multi = () => (S.members || []).length > 1;
+  const personKey = (t) => (!t.by || t.by === 'me' ? meKey() : t.by);
+  function personName(key) {
+    if (!key || key === 'me' || key === meKey()) return myName();
+    const m = (S.members || []).find((x) => x.uid === key);
+    return m ? m.name : 'Outra pessoa';
+  }
+  const ownerLabel = (o) => (o === 'casa' ? 'Conjunta' : (o === 'me' || o === meKey()) ? (multi() ? 'Minha' : 'Pessoal') : personName(o));
+  function ownerOptions(sel) {
+    const opts = [[meKey(), 'Minha']];
+    for (const m of S.members || []) if (m.uid !== meKey()) opts.push([m.uid, m.name]);
+    if (sel && sel !== 'casa' && !opts.some(([k]) => k === sel)) opts.push([sel, personName(sel)]);
+    opts.push(['casa', 'Conjunta (dos dois)']);
+    return opts.map(([k, l]) => `<option value="${esc(k)}" ${k === sel ? 'selected' : ''}>${esc(l)}</option>`).join('');
+  }
+
+  function cloudSection() {
+    let h = `<section class="card"><h2>Nuvem e família <small>${esc(STATUS_LABEL[cloudStatus] || cloudStatus)}</small></h2>`;
+    if (!CFG) {
+      h += `<div class="muted" style="font-size:14px">Para lançar a dois, configure o Firebase gratuito e preencha o arquivo <b>config.js</b> no GitHub (guia no README, cerca de 15 minutos). Até lá, tudo fica só neste iPhone.</div>`;
+    } else if (!cloud) {
+      h += `<div class="muted" style="font-size:14px">${cloudErr ? esc(cloudErr) : 'Carregando…'}</div>`;
+    } else if (!cloudUser) {
+      h += `<div class="muted" style="font-size:14px;margin-bottom:10px">Entre com sua conta para sincronizar com outra pessoa. Cada um cria a própria conta.</div><div class="btns"><button class="btn" data-act="authUp">Criar conta</button><button class="btn primary" data-act="authIn">Entrar</button></div>`;
+    } else if (!S.settings.hid) {
+      h += `<div class="muted" style="font-size:14px;margin-bottom:10px">Conectado como ${esc(S.settings.email)}. Crie a casa (quem começa) ou entre com o código que a outra pessoa enviou.</div><div class="btns"><button class="btn" data-act="houseJoin">Entrar com código</button><button class="btn primary" data-act="houseNew">Criar casa</button></div>`;
+    } else {
+      h += `<div class="list">${(S.members.length ? S.members : [{ uid: meKey(), name: myName() }]).map((m) => `<div class="item"><span class="dot" style="background:var(--tr)">${esc(initials(m.name))}</span><span class="main"><div class="t">${esc(m.name)}${m.uid === meKey() ? ' <span class="tag">você</span>' : ''}</div></span></div>`).join('')}</div>`;
+      if (cloudErr) h += `<div class="notice" style="margin-top:10px">${esc(cloudErr)} <button class="mini" data-act="cloudRetry">Tentar de novo</button></div>`;
+      if ((S.members || []).length < 6) h += `<div class="muted" style="font-size:13px;margin:10px 0 6px">Código de convite</div><div style="font:600 17px ui-monospace,Menlo,monospace;letter-spacing:.04em;overflow-wrap:anywhere">${esc(FluxoSync.fmtCode(S.settings.hid))}</div>`;
+      h += `<div class="btns" style="margin-top:10px"><button class="btn" data-act="signOut">Sair da conta</button><button class="btn primary" data-act="houseShare">Convidar</button></div>`;
+      h += `<div class="muted" style="font-size:13px;margin-top:8px">Conectado como ${esc(S.settings.email)}. Funciona sem internet: o que você lançar sobe quando a conexão voltar.</div>`;
+    }
+    return h + '</section>';
+  }
+
+  function openAuth(mode) {
+    const up = mode === 'up';
+    openSheet(`<h3>${up ? 'Criar conta' : 'Entrar'} <button class="iconbtn" data-act="close" aria-label="Fechar">${I.x}</button></h3><form id="authForm">
+      ${up ? `<label class="f"><span>Seu nome</span><input class="inp" name="name" required value="${esc(S.settings.name)}" autocomplete="given-name"></label>` : ''}
+      <label class="f"><span>E-mail</span><input class="inp" name="email" type="email" required autocomplete="email" autocapitalize="off" value="${esc(S.settings.email || '')}"></label>
+      <label class="f"><span>Senha</span><input class="inp" name="pass" type="password" required minlength="6" autocomplete="${up ? 'new-password' : 'current-password'}"></label>
+      <div class="notice" id="authErr" hidden></div>
+      <button class="btn primary block">${up ? 'Criar conta' : 'Entrar'}</button>
+      ${up ? '' : '<button type="button" class="btn block" style="margin-top:8px" data-act="authReset">Esqueci a senha</button>'}
+      <div class="muted" style="font-size:13px;margin-top:10px">Conta do Fluxo no Firebase, separada do seu ID Apple. A senha fica no Google; o Fluxo não a guarda.</div></form>`);
+    const form = sheetEl.querySelector('#authForm');
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const err = form.querySelector('#authErr'); err.hidden = true;
+      const btn = form.querySelector('.btn.primary'); btn.disabled = true; btn.textContent = 'Aguarde…';
+      try {
+        if (up) { S.settings.name = form.name.value.trim(); save(); await cloud.signUp(form.email.value, form.pass.value, S.settings.name); }
+        else await cloud.signIn(form.email.value, form.pass.value);
+        closeSheet(); go('mais'); toast(up ? 'Conta criada.' : 'Conectado.');
+      } catch (ex) { err.textContent = FluxoSync.errMsg(ex); err.hidden = false; btn.disabled = false; btn.textContent = up ? 'Criar conta' : 'Entrar'; }
+    });
+  }
+  async function createHouse() {
+    if (!S.settings.name) { toast('Preencha seu nome em Preferências antes.'); return; }
+    try {
+      const hid = await cloud.createHousehold(myName());
+      S.settings.hid = hid; S.sync = { hid, shadow: {} };
+      S.members = [{ uid: meKey(), name: myName() }];
+      adoptIdentity(); await flush(); startSync(); rerender();
+      toast('Casa criada. Toque em Convidar para enviar o código.');
+    } catch (e) { toast(FluxoSync.errMsg(e)); }
+  }
+  function openJoin() {
+    openSheet(`<h3>Entrar na casa <button class="iconbtn" data-act="close" aria-label="Fechar">${I.x}</button></h3><form id="joinForm">
+      <label class="f"><span>Código de convite (20 letras e números)</span><input class="inp" name="code" required autocapitalize="characters" autocomplete="off" placeholder="XXXXX-XXXXX-XXXXX-XXXXX" style="font-family:ui-monospace,Menlo,monospace"></label>
+      <div class="notice" id="joinErr" hidden></div><button class="btn primary block">Continuar</button></form>`);
+    const form = sheetEl.querySelector('#joinForm');
+    form.addEventListener('submit', (e) => { e.preventDefault(); joinFlow(form.code.value); });
+  }
+  function choose(msg, options) {
+    return new Promise((res) => {
+      const scrim = document.createElement('div'); scrim.className = 'scrim show'; scrim.style.zIndex = 59;
+      const d = document.createElement('div'); d.className = 'dialog'; d.setAttribute('role', 'alertdialog');
+      d.innerHTML = `<p>${esc(msg)}</p>${options.map((o, i) => `<button class="btn block ${o.primary ? 'primary' : ''}" style="margin-top:8px" data-i="${i}">${esc(o.label)}</button>`).join('')}`;
+      const done = (v) => { scrim.remove(); d.remove(); res(v); };
+      d.addEventListener('click', (e) => { const b = e.target.closest('[data-i]'); if (b) done(options[+b.dataset.i].value); });
+      scrim.onclick = () => done(null);
+      document.body.append(scrim, d);
+    });
+  }
+  // Evita que "Carteira" e "Conta corrente" padrão das duas pessoas virem a mesma conta
+  function remapForJoin() {
+    const map = {};
+    for (const a of S.accounts) if (['carteira', 'cc'].includes(a.id)) { const nid = uid(); map[a.id] = nid; a.id = nid; a.name = `${a.name} (${myName()})`; }
+    for (const t of S.txs) { if (map[t.accountId]) t.accountId = map[t.accountId]; if (map[t.toAccountId]) t.toAccountId = map[t.toAccountId]; }
+    for (const r of S.recurring) if (map[r.accountId]) r.accountId = map[r.accountId];
+    if (map[S.settings.defaultAccountId]) S.settings.defaultAccountId = map[S.settings.defaultAccountId];
+  }
+  async function joinFlow(code) {
+    if (!S.settings.name) { toast('Preencha seu nome em Preferências antes.'); return; }
+    let mode = 'merge';
+    if (S.txs.length || S.recurring.length) {
+      mode = await choose(`Este iPhone já tem ${S.txs.length} lançamentos. O que fazer com eles?`, [
+        { label: 'Juntar aos da casa', value: 'merge', primary: true },
+        { label: 'Usar só os da casa', value: 'replace' },
+        { label: 'Cancelar', value: null },
+      ]);
+      if (!mode) return;
+    }
+    const err = sheetEl && sheetEl.querySelector('#joinErr');
+    try {
+      const hid = await cloud.joinHousehold(code, myName());
+      if (mode === 'replace') {
+        await DB.set('antesDeEntrarNaCasa', JSON.parse(JSON.stringify(S)));
+        S.txs = []; S.accounts = []; S.categories = []; S.recurring = []; S.learn = {};
+      } else remapForJoin();
+      S.settings.hid = hid; S.sync = { hid, shadow: {} };
+      adoptIdentity(); await flush(); startSync();
+      closeSheet(); go('mais');
+      toast('Você entrou na casa. Cadastre suas contas e cartões (dono: você).');
+    } catch (e) {
+      const m = FluxoSync.errMsg(e);
+      if (err) { err.textContent = m.includes('permissão') ? 'Código não encontrado ou sem permissão. Confira o código com a outra pessoa.' : m; err.hidden = false; } else toast(m);
+    }
+  }
+  async function shareInvite() {
+    const code = FluxoSync.fmtCode(S.settings.hid);
+    const text = `Entre na casa do Fluxo:\n1. Abra ${location.origin + location.pathname} no Safari e adicione à Tela de Início\n2. Ajustes › Nuvem e família › Criar conta › Entrar com código\nCódigo: ${code}`;
+    try { if (navigator.share) { await navigator.share({ text }); return; } } catch (e) { if (e.name === 'AbortError') return; }
+    try { await navigator.clipboard.writeText(text); toast('Convite copiado. Cole no WhatsApp.'); } catch (e) { toast('Código: ' + code); }
   }
 
   /* =========================================================
@@ -1041,19 +1298,33 @@
           else setupLock();
         } else { S.settings[k] = !S.settings[k]; save(); rerender(); }
         break;
+      case 'person': ui.person = k; rerender(); break;
+      case 'authIn': openAuth('in'); break;
+      case 'authUp': openAuth('up'); break;
+      case 'authReset': { const em = sheetEl && sheetEl.querySelector('[name=email]'); if (!em || !em.value) { toast('Digite seu e-mail primeiro.'); break; } try { await cloud.reset(em.value); toast('Enviei um e-mail para redefinir a senha.'); } catch (err) { toast(FluxoSync.errMsg(err)); } break; }
+      case 'houseNew': createHouse(); break;
+      case 'houseJoin': openJoin(); break;
+      case 'houseShare': shareInvite(); break;
+      case 'signOut': if (await ask('Sair da conta? Os dados continuam neste iPhone, mas param de sincronizar.', { ok: 'Sair' })) { stopSync(); try { await cloud.signOut(); } catch (err) { /* offline */ } S.settings.hid = null; S.sync = { hid: null, shadow: {} }; S.members = []; save(); rerender(); } break;
+      case 'cloudRetry': stopSync(); startSync(); break;
       case 'backup': backup(); break;
       case 'restore': document.getElementById('restoreFile').click(); break;
       case 'wipe':
         if (await ask('Apagar todos os lançamentos, contas e ajustes deste iPhone? Isso não pode ser desfeito. Faça um backup antes.', { ok: 'Apagar tudo', danger: true })) {
-          if (await ask('Tem certeza? Esta é a última confirmação.', { ok: 'Apagar', danger: true })) { S = newState(); await flush(); go('inicio'); toast('Dados apagados.'); }
+          if (await ask('Tem certeza? Esta é a última confirmação.', { ok: 'Apagar', danger: true })) {
+            // com sincronização ligada, apaga só deste iPhone e desconecta (os dados da casa continuam na nuvem)
+            if (cloudUser) { stopSync(); try { await cloud.signOut(); } catch (err) { /* offline */ } }
+            S = newState(); await flush(); go('inicio'); toast('Dados apagados deste iPhone.');
+          }
         }
         break;
     }
   });
+  let renameT;
   document.addEventListener('input', (e) => {
     const t = e.target;
     if (t.dataset.ui === 'search') { ui.search = t.value; const pos = t.selectionStart; render(); const s = app.querySelector('[data-ui="search"]'); s.focus(); s.setSelectionRange(pos, pos); }
-    if (t.dataset.set === 'name') { S.settings.name = t.value.trim(); save(); }
+    if (t.dataset.set === 'name') { S.settings.name = t.value.trim(); save(); clearTimeout(renameT); renameT = setTimeout(() => { if (cloud && cloudUser && S.settings.hid && S.settings.name) cloud.rename(S.settings.hid, S.settings.name).catch(() => {}); }, 1500); }
     if (t.id === 'chatIn') { t.style.height = 'auto'; t.style.height = Math.min(140, t.scrollHeight) + 'px'; }
   });
   document.addEventListener('change', (e) => {
@@ -1100,6 +1371,7 @@
     const fromIcon = new URLSearchParams(location.search).get('origem') === 'icone';
     if (fromIcon) history.replaceState(null, '', location.pathname + '#' + ui.view);
     if (fromIcon && S.settings.quickStart && !S.settings.lock && ui.view !== 'assistente') openQuick();
+    initCloud();
     if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
       const hadController = !!navigator.serviceWorker.controller;
       navigator.serviceWorker.register('sw.js').catch(() => {});
@@ -1108,6 +1380,6 @@
     }
   }
   // exposto para testes automáticos
-  window.__fluxo = { get state() { return S; }, submitPhrase, chatSend, go, flush };
+  window.__fluxo = { get state() { return S; }, submitPhrase, chatSend, go, flush, get engine() { return engine; } };
   start();
 })();
